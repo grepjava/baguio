@@ -3,11 +3,12 @@
 //
 // Entry module: `import baguio from "<path-or-repo>";`
 // Re-exports all baguio runtime, timer, synchronization, structured task
-// lifecycle, and coroutine APIs under `namespace baguio;`.
+// lifecycle, blocking thread pool, and coroutine APIs under `namespace baguio;`.
 namespace baguio;
 
 import .runtime;
 import .time;
 import .sync;
 import .task;
+import .blocking;
 import .coro;

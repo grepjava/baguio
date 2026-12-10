@@ -26,6 +26,7 @@ enum Wait {
     Cancelled { token: CancellationToken },
     TaskTracker { tracker: TaskTracker },
     JoinSet { js: JoinSet },
+    Join { handle: JoinHandle },
 }
 
 enum Event {
@@ -58,6 +59,7 @@ fn wait_oneshot(os: Oneshot) -> Wait { return Wait.Oneshot { os: os }; }
 fn wait_cancel(tok: CancellationToken) -> Wait { return Wait.Cancelled { token: tok }; }
 fn wait_tracker(tr: TaskTracker) -> Wait { return Wait.TaskTracker { tracker: tr }; }
 fn wait_join_set(js: JoinSet) -> Wait { return Wait.JoinSet { js: js }; }
+fn wait_join(h: JoinHandle) -> Wait { return Wait.Join { handle: h }; }
 
 // ============================================================================
 // Composable Async Awaitables for User `coro fn` Tasks
@@ -140,6 +142,13 @@ coro fn wait_cancelled(tok: CancellationToken) yield Wait resume Event {
 coro fn wait_tracker_done(tr: TaskTracker) yield Wait resume Event {
     if is_closed(tr) && is_empty(tr) { return; }
     yield Wait.TaskTracker { tracker: tr };
+}
+
+coro fn await_join(h: JoinHandle) -> bool yield Wait resume Event {
+    let st = join_status(h);
+    if st != JOIN_PENDING { return st == JOIN_COMPLETED; }
+    let ev = yield Wait.Join { handle: h };
+    return ev != Event.Cancelled;
 }
 
 // ============================================================================
@@ -481,6 +490,14 @@ fn coro_worker_loop<T, F>(rt: CoroRuntime, worker_id: i64) {
                     },
                     JoinSet js => {
                         let rc = baguio_join_set_register_coro_waker(js.js.handle, rt.handle, worker_id, cur_slot);
+                        if rc == CORO_WAIT_PARKED {
+                            active_waiters++;
+                        } else {
+                            ready.push(CoroReadyItem { slot: cur_slot, ev: coro_event_from_wait_rc(rc) });
+                        }
+                    },
+                    Join j => {
+                        let rc = baguio_join_register_coro_waker(j.handle.rt, j.handle.task_id, rt.handle, worker_id, cur_slot);
                         if rc == CORO_WAIT_PARKED {
                             active_waiters++;
                         } else {

@@ -95,6 +95,7 @@ fn main() {
         global_queue_interval: 61,
         max_lifo_polls: 31,
         coop_budget: 128,
+        ..
     };
     let rt = baguio::runtime_new(cfg);
     let tids = baguio::start_workers(rt, raw_worker);

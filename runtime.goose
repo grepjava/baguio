@@ -32,10 +32,12 @@ const CORO_WAIT_CANCELLED: i64 = 3;
 // ============================================================================
 
 struct Config {
-    num_workers: i64           = 0,    // <= 0 selects hardware_threads()
-    global_queue_interval: i64 = 61,   // Tokio default: check global queue every 61 ticks
-    max_lifo_polls: i64        = 31,   // Tokio default: cap consecutive LIFO polls at 31
-    coop_budget: i64           = 128,  // Tokio default: cooperative budget per poll
+    num_workers: i64            = 0,     // <= 0 selects hardware_threads()
+    global_queue_interval: i64  = 61,    // Tokio default: check global queue every 61 ticks
+    max_lifo_polls: i64         = 31,    // Tokio default: cap consecutive LIFO polls at 31
+    coop_budget: i64            = 128,   // Tokio default: cooperative budget per poll
+    max_blocking_threads: i64   = 512,   // Tokio default: max blocking pool OS threads
+    blocking_keep_alive_ms: i64 = 10000, // Tokio default: idle blocking thread keep-alive (ms)
 }
 
 struct PoppedTask {
@@ -48,23 +50,26 @@ struct PoppedTask {
 }
 
 struct Metrics {
-    num_workers: i64          = 0,
-    tasks_spawned: i64        = 0,
-    tasks_completed: i64      = 0,
-    tasks_cancelled: i64      = 0,
-    tasks_in_flight: i64      = 0,
-    local_pushes: i64         = 0,
-    lifo_polls: i64           = 0,
-    global_injections: i64    = 0,
-    overflow_batches: i64     = 0,
-    steal_attempts: i64       = 0,
-    steal_successes: i64      = 0,
-    tasks_stolen: i64         = 0,
-    park_count: i64           = 0,
-    unpark_count: i64         = 0,
-    timers_fired: i64         = 0,
-    tasks_recycled: i64       = 0,
-    slab_slots_allocated: i64 = 0,
+    num_workers: i64            = 0,
+    tasks_spawned: i64          = 0,
+    tasks_completed: i64        = 0,
+    tasks_cancelled: i64        = 0,
+    tasks_in_flight: i64        = 0,
+    local_pushes: i64           = 0,
+    lifo_polls: i64             = 0,
+    global_injections: i64      = 0,
+    overflow_batches: i64       = 0,
+    steal_attempts: i64         = 0,
+    steal_successes: i64        = 0,
+    tasks_stolen: i64           = 0,
+    park_count: i64             = 0,
+    unpark_count: i64           = 0,
+    timers_fired: i64           = 0,
+    tasks_recycled: i64         = 0,
+    slab_slots_allocated: i64   = 0,
+    blocking_threads_alive: i64 = 0,
+    blocking_threads_idle: i64  = 0,
+    blocking_queue_depth: i64   = 0,
 }
 
 struct WorkerMetrics {
@@ -101,7 +106,7 @@ struct WorkerContext {
 }
 
 // ============================================================================
-// Native FFI Bindings (src/baguio.c)
+// Native FFI Bindings (src/baguio.c & src/baguio_blocking.c)
 // ============================================================================
 
 extern fn baguio_rt_create(cfg: const Config&) -> u64;
@@ -140,7 +145,11 @@ extern fn baguio_join_wait_bytes(rt_handle: u64, task_id: u64, out: u8[>..]&) ->
 extern fn baguio_join_try_bytes(rt_handle: u64, task_id: u64, out: u8[>..]&, status_out: i64&) -> bool;
 extern fn baguio_join_try_raw(rt_handle: u64, task_id: u64, val_out: i64&, status_out: i64&) -> bool;
 extern fn baguio_join_register_waker(rt_handle: u64, target_task_id: u64, waiter_task_id: u64) -> bool;
+extern fn baguio_join_register_coro_waker(rt_handle: u64, target_task_id: u64, c_handle: u64, worker_id: i64, slot_id: i64) -> i64;
 extern fn baguio_task_release(rt_handle: u64, task_id: u64);
+
+extern fn baguio_blocking_pop_exited_tid(rt_handle: u64, tid_out: i64&) -> bool;
+extern fn baguio_blocking_wait_goose_exit(rt_handle: u64) -> bool;
 
 // ============================================================================
 // Internal Generic Serialization Helpers
@@ -170,6 +179,8 @@ fn default_config() -> Config {
         global_queue_interval: 61,
         max_lifo_polls: 31,
         coop_budget: 128,
+        max_blocking_threads: 512,
+        blocking_keep_alive_ms: 10000,
     };
 }
 
@@ -244,18 +255,39 @@ fn join_workers(tids: const i64[:]) {
     }
 }
 
-// Graceful shutdown + join all workers + destroy runtime resources.
+// Non-blocking reap of any Goose blocking-pool OS threads that already exited.
+fn reap_blocking_workers(rt: Runtime) {
+    var tid: i64 = 0;
+    while baguio_blocking_pop_exited_tid(rt.handle, tid) {
+        thread_wait(tid);
+    }
+}
+
+// Wait for all dynamically spawned Goose blocking-pool OS threads to exit and join them.
+fn join_blocking_workers(rt: Runtime) {
+    loop {
+        reap_blocking_workers(rt);
+        if !baguio_blocking_wait_goose_exit(rt.handle) {
+            reap_blocking_workers(rt);
+            break;
+        }
+    }
+}
+
+// Graceful shutdown + join all async & blocking workers + destroy runtime resources.
 fn close(rt: Runtime, tids: const i64[:]) {
     shutdown(rt);
     join_workers(tids);
+    join_blocking_workers(rt);
     destroy(rt);
 }
 
 // Graceful shutdown with timeout escalation + join all workers + destroy runtime.
-// Returns true if all in-flight tasks drained cleanly before timeout.
+// Returns true if all in-flight tasks (async + blocking) drained cleanly before timeout.
 fn close_timeout(rt: Runtime, tids: const i64[:], timeout_ns: i64) -> bool {
     let drained = shutdown_timeout(rt, timeout_ns);
     join_workers(tids);
+    join_blocking_workers(rt);
     destroy(rt);
     return drained;
 }

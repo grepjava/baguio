@@ -313,6 +313,9 @@ struct bg_runtime {
     /* Integrated timer wheel */
     bg_timer_wheel_t timers;
 
+    /* Dedicated blocking thread pool */
+    struct bg_blocking_pool *blocking;
+
     /* Metrics */
     _Atomic int64_t  tasks_spawned;
     _Atomic int64_t  tasks_completed;
@@ -341,6 +344,14 @@ static inline uint64_t xorshift64(uint64_t *state) {
 
 bg_runtime_t *bg_rt_from_handle(uint64_t h) {
     return (bg_runtime_t *)(uintptr_t)h;
+}
+
+struct bg_blocking_pool *bg_rt_get_blocking_pool(bg_runtime_t *rt) {
+    return rt ? rt->blocking : NULL;
+}
+
+int64_t bg_rt_tasks_in_flight(bg_runtime_t *rt) {
+    return rt ? atomic_load_explicit(&rt->tasks_in_flight, memory_order_acquire) : 0;
 }
 
 /* ==========================================================================
@@ -965,6 +976,10 @@ static uint64_t rt_create_impl(const baguio_config_t *cfg, bool current_thread) 
 
     timer_wheel_init(&rt->timers);
 
+    int64_t max_blk = (cfg && cfg->max_blocking_threads > 0) ? cfg->max_blocking_threads : 512;
+    int64_t ka_ms   = (cfg && cfg->blocking_keep_alive_ms > 0) ? cfg->blocking_keep_alive_ms : 10000;
+    rt->blocking    = bg_blocking_pool_create(rt, max_blk, ka_ms);
+
     atomic_init(&rt->tasks_spawned, 0);
     atomic_init(&rt->tasks_completed, 0);
     atomic_init(&rt->tasks_cancelled, 0);
@@ -994,6 +1009,11 @@ uint64_t baguio_rt_create_current_thread(const baguio_config_t *cfg) {
 void baguio_rt_destroy(uint64_t rt_handle) {
     bg_runtime_t *rt = bg_rt_from_handle(rt_handle);
     if (!rt) return;
+
+    if (rt->blocking) {
+        bg_blocking_pool_destroy(rt->blocking);
+        rt->blocking = NULL;
+    }
 
     timer_wheel_destroy(&rt->timers);
 
@@ -1034,6 +1054,9 @@ void baguio_rt_shutdown(uint64_t rt_handle) {
     if (!rt) return;
     atomic_store_explicit(&rt->shutdown_graceful, true, memory_order_seq_cst);
     rt_unpark_all(rt);
+    if (rt->blocking) {
+        bg_blocking_pool_shutdown(rt->blocking, false);
+    }
 }
 
 void baguio_rt_shutdown_now(uint64_t rt_handle) {
@@ -1042,6 +1065,9 @@ void baguio_rt_shutdown_now(uint64_t rt_handle) {
     atomic_store_explicit(&rt->shutdown_now, true, memory_order_seq_cst);
     atomic_store_explicit(&rt->shutdown_graceful, true, memory_order_seq_cst);
     rt_unpark_all(rt);
+    if (rt->blocking) {
+        bg_blocking_pool_shutdown(rt->blocking, true);
+    }
     bg_mutex_lock(&rt->idle_wait_mu);
     bg_cond_broadcast(&rt->idle_wait_cv);
     bg_mutex_unlock(&rt->idle_wait_mu);
@@ -1119,6 +1145,10 @@ void baguio_rt_metrics(uint64_t rt_handle, baguio_metrics_t *out) {
     out->timers_fired         = atomic_load_explicit(&rt->timers_fired, memory_order_relaxed);
     out->tasks_recycled       = atomic_load_explicit(&rt->tasks_recycled, memory_order_relaxed);
     out->slab_slots_allocated = atomic_load_explicit(&rt->slab_slots_allocated, memory_order_relaxed);
+    bg_blocking_pool_metrics(rt->blocking,
+                             &out->blocking_threads_alive,
+                             &out->blocking_threads_idle,
+                             &out->blocking_queue_depth);
 }
 
 void baguio_rt_worker_metrics(uint64_t rt_handle, int64_t worker_id, baguio_worker_metrics_t *out) {
@@ -1500,6 +1530,9 @@ static void rt_notify_task_finished(bg_runtime_t *rt, int64_t worker_id, bg_task
         bg_mutex_unlock(&rt->idle_wait_mu);
         if (atomic_load_explicit(&rt->shutdown_graceful, memory_order_acquire)) {
             rt_unpark_all(rt);
+            if (rt->blocking) {
+                bg_blocking_pool_wake_all(rt->blocking);
+            }
         }
     }
 }
@@ -1863,9 +1896,138 @@ bool baguio_join_register_waker(uint64_t rt_handle, uint64_t target_task_id, uin
     return true;
 }
 
+int64_t baguio_join_register_coro_waker(uint64_t rt_handle, uint64_t target_task_id,
+                                        uint64_t c_handle, int64_t worker_id, int64_t slot_id) {
+    bg_runtime_t *rt = bg_rt_from_handle(rt_handle);
+    bg_task_t *t = bg_rt_get_task(rt, target_task_id);
+    if (!t) return BAGUIO_CORO_WAIT_CANCELLED;
+    uint32_t expected_gen = tid_gen(target_task_id);
+
+    bg_mutex_lock(&t->join_mu);
+    uint64_t gr = atomic_load_explicit(&t->gen_refs, memory_order_acquire);
+    if (gr_gen(gr) != expected_gen || gr_refs(gr) == 0) {
+        bg_mutex_unlock(&t->join_mu);
+        return BAGUIO_CORO_WAIT_CANCELLED;
+    }
+    uint32_t st = atomic_load_explicit(&t->state, memory_order_acquire);
+    if (st & TASK_STATE_HOOKS_DONE) {
+        bg_mutex_unlock(&t->join_mu);
+        return (st & TASK_STATE_COMPLETE) ? BAGUIO_CORO_WAIT_READY : BAGUIO_CORO_WAIT_CANCELLED;
+    }
+    bg_waker_list_push_coro(&t->join_wakers, c_handle, worker_id, slot_id, 0);
+    bg_mutex_unlock(&t->join_mu);
+    return BAGUIO_CORO_WAIT_PARKED;
+}
+
 void baguio_task_release(uint64_t rt_handle, uint64_t task_id) {
     bg_runtime_t *rt = bg_rt_from_handle(rt_handle);
     bg_task_t *t = bg_rt_get_task(rt, task_id);
     if (!t) return;
     rt_task_drop_ref(rt, t, tid_gen(task_id), TASK_REF_JOIN_HANDLE, -1);
+}
+
+/* ==========================================================================
+ * Blocking Pool Slab Hooks & block_in_place Worker Offload
+ * ========================================================================== */
+
+uint64_t bg_rt_alloc_blocking_task(bg_runtime_t *rt, int64_t from_worker,
+                                   uint64_t tag, int64_t arg0, int64_t arg1,
+                                   const uint8_t *bytes_data, int64_t bytes_len,
+                                   bool detached) {
+    if (!rt) return 0;
+    bg_task_t *t = rt_alloc_task(rt, from_worker, detached);
+    t->tag  = tag;
+    t->arg0 = arg0;
+    t->arg1 = arg1;
+    if (bytes_data && bytes_len > 0) {
+        bg_buf_set(&t->payload, bytes_data, bytes_len);
+    }
+    uint64_t tid = t->task_id;
+    atomic_fetch_add_explicit(&rt->tasks_spawned, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&rt->tasks_in_flight, 1, memory_order_seq_cst);
+    return tid;
+}
+
+bool bg_rt_begin_blocking_task(bg_runtime_t *rt, uint64_t task_id, baguio_popped_t *out) {
+    bg_task_t *t = bg_rt_get_task(rt, task_id);
+    if (!t) return false;
+    uint32_t expected_gen = tid_gen(task_id);
+
+    uint32_t st = atomic_load_explicit(&t->state, memory_order_acquire);
+    for (;;) {
+        uint64_t gr = atomic_load_explicit(&t->gen_refs, memory_order_acquire);
+        if (gr_gen(gr) != expected_gen || !(gr_refs(gr) & TASK_REF_SCHEDULER)) {
+            return false;
+        }
+        if (st & (TASK_STATE_COMPLETE | TASK_STATE_CANCELLED)) {
+            return false;
+        }
+        uint32_t next = (st & ~TASK_STATE_NOTIFIED) | TASK_STATE_RUNNING;
+        if (atomic_compare_exchange_weak_explicit(&t->state, &st, next,
+                                                  memory_order_acq_rel, memory_order_acquire)) {
+            break;
+        }
+    }
+
+    if (out) {
+        out->task_id     = t->task_id;
+        out->tag         = t->tag;
+        out->arg0        = t->arg0;
+        out->arg1        = t->arg1;
+        out->budget      = rt->coop_budget;
+        out->wake_reason = atomic_exchange_explicit(&t->wake_reason, BAGUIO_WAKE_READY, memory_order_acq_rel);
+    }
+    return true;
+}
+
+void bg_rt_finish_blocking_if_running(uint64_t rt_handle, uint64_t task_id) {
+    bg_runtime_t *rt = bg_rt_from_handle(rt_handle);
+    bg_task_t *t = bg_rt_get_task(rt, task_id);
+    if (!t) return;
+    uint32_t st = atomic_load_explicit(&t->state, memory_order_acquire);
+    if ((st & TASK_STATE_RUNNING) && !(st & (TASK_STATE_COMPLETE | TASK_STATE_CANCELLED))) {
+        baguio_task_complete_raw(rt_handle, -1, task_id, 0);
+    }
+}
+
+int64_t baguio_block_in_place_enter(uint64_t rt_handle, int64_t worker_id) {
+    bg_runtime_t *rt = bg_rt_from_handle(rt_handle);
+    if (!rt || worker_id < 0 || worker_id >= rt->num_workers) return 0;
+
+    bg_worker_t *w = &rt->workers[worker_id];
+    rt_transition_from_searching(rt, w, true);
+
+    uint64_t drained[LOCAL_QUEUE_CAP + 1u];
+    uint32_t count = 0;
+
+    if (w->lifo_slot != 0) {
+        drained[count++] = w->lifo_slot;
+        w->lifo_slot  = 0;
+        w->lifo_polls = 0;
+    }
+
+    for (;;) {
+        uint64_t tid = local_queue_pop(&w->local);
+        if (tid == 0) break;
+        drained[count++] = tid;
+        if (count >= LOCAL_QUEUE_CAP + 1u) break;
+    }
+
+    if (count > 0) {
+        rt_inject_push_batch(rt, drained, count);
+        int64_t extra = (int64_t)count - 1;
+        if (extra > rt->num_workers - 1) extra = rt->num_workers - 1;
+        for (int64_t i = 0; i < extra; i++) {
+            rt_unpark_one(rt, true);
+        }
+    } else if (atomic_load_explicit(&rt->inject_len, memory_order_acquire) > 0) {
+        rt_unpark_one(rt, true);
+    }
+
+    return (int64_t)count;
+}
+
+void baguio_block_in_place_exit(uint64_t rt_handle, int64_t worker_id) {
+    (void)rt_handle;
+    (void)worker_id;
 }

@@ -1,5 +1,6 @@
 /* baguio_internal.h — Shared internal C11 structures and helpers across
- * baguio's C runtime modules (scheduler, sync, structured task lifecycle).
+ * baguio's C runtime modules (scheduler, sync, structured task lifecycle,
+ * and dedicated blocking thread pool).
  */
 
 #ifndef BAGUIO_INTERNAL_H
@@ -278,7 +279,7 @@ static inline void bg_wake_list(uint64_t rt_handle, int64_t from_worker,
 }
 
 /* ==========================================================================
- * Task Slab & Atomic State Machine (shared with baguio_task.c)
+ * Task Slab & Atomic State Machine (shared with baguio_task.c & blocking)
  * ========================================================================== */
 
 #define TASK_STATE_RUNNING    (1u << 0)
@@ -309,6 +310,7 @@ static inline uint32_t tid_slot(uint64_t id) { return (uint32_t)(id & 0xFFFFFFFF
 
 struct bg_join_set;
 struct bg_tracker;
+struct bg_blocking_pool;
 typedef struct bg_runtime bg_runtime_t;
 
 typedef struct bg_task {
@@ -332,12 +334,32 @@ typedef struct bg_task {
     bool                join_inited;
 } bg_task_t;
 
-/* Internal cross-TU functions */
-bg_runtime_t *bg_rt_from_handle(uint64_t rt_handle);
-bg_task_t    *bg_rt_get_task(bg_runtime_t *rt, uint64_t task_id);
+/* Internal cross-TU functions (implemented in src/baguio.c) */
+bg_runtime_t            *bg_rt_from_handle(uint64_t rt_handle);
+bg_task_t               *bg_rt_get_task(bg_runtime_t *rt, uint64_t task_id);
+struct bg_blocking_pool *bg_rt_get_blocking_pool(bg_runtime_t *rt);
+int64_t                  bg_rt_tasks_in_flight(bg_runtime_t *rt);
+uint64_t                 bg_rt_alloc_blocking_task(bg_runtime_t *rt, int64_t from_worker,
+                                                   uint64_t tag, int64_t arg0, int64_t arg1,
+                                                   const uint8_t *bytes_data, int64_t bytes_len,
+                                                   bool detached);
+bool                     bg_rt_begin_blocking_task(bg_runtime_t *rt, uint64_t task_id,
+                                                   baguio_popped_t *out);
+void                     bg_rt_finish_blocking_if_running(uint64_t rt_handle, uint64_t task_id);
 
 /* Lifecycle callbacks invoked by scheduler when a task completes/cancels */
 void bg_join_set_notify_done(struct bg_join_set *js, uint64_t task_id, int64_t from_worker);
 void bg_tracker_notify_done(struct bg_tracker *tr, int64_t from_worker);
+
+/* Dedicated blocking thread pool lifecycle (implemented in src/baguio_blocking.c) */
+struct bg_blocking_pool *bg_blocking_pool_create(bg_runtime_t *rt, int64_t max_threads,
+                                                 int64_t keep_alive_ms);
+void bg_blocking_pool_shutdown(struct bg_blocking_pool *bp, bool immediate);
+void bg_blocking_pool_wake_all(struct bg_blocking_pool *bp);
+void bg_blocking_pool_destroy(struct bg_blocking_pool *bp);
+void bg_blocking_pool_metrics(struct bg_blocking_pool *bp,
+                              int64_t *threads_alive_out,
+                              int64_t *threads_idle_out,
+                              int64_t *queue_depth_out);
 
 #endif /* BAGUIO_INTERNAL_H */

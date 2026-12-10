@@ -14,6 +14,8 @@
  *     REF_JOIN_HANDLE) and per-worker / global freelists for unbounded uptime.
  *   - Race-free bitflag task state machine (RUNNING | NOTIFIED | COMPLETE | CANCELLED)
  *     with 128-byte small-buffer optimization for task state & results.
+ *   - Dedicated dynamic blocking thread pool (`spawn_blocking`, `block_in_place`)
+ *     with on-demand thread scaling, idle keep-alive teardown, and graceful drain.
  *   - Structured lifecycle primitives: shutdown_timeout, current-thread runtime,
  *     CancellationToken, JoinSet, and TaskTracker.
  *   - Task-aware & coroutine-aware sync primitives: Oneshot, bounded Channel,
@@ -38,6 +40,9 @@ typedef struct {
     int64_t len;
 } baguio_bytes_t;
 
+/* Native C blocking job callback signature (used by spawn_blocking_native & fs). */
+typedef void (*baguio_blocking_fn_t)(uint64_t rt_handle, uint64_t task_id, void *user_ctx);
+
 /* Runtime configuration (all 8-byte fields, packed to match Goose struct). */
 #pragma pack(push, 1)
 typedef struct {
@@ -45,6 +50,8 @@ typedef struct {
     int64_t global_queue_interval;  /* ticks between global queue checks (default 61) */
     int64_t max_lifo_polls;         /* max consecutive LIFO polls before flush (default 31) */
     int64_t coop_budget;            /* default cooperative poll budget per turn (default 128) */
+    int64_t max_blocking_threads;   /* <= 0 means default (512) */
+    int64_t blocking_keep_alive_ms; /* <= 0 means default (10000 ms) */
 } baguio_config_t;
 
 /* Popped task descriptor returned to a worker (all 8-byte fields, packed). */
@@ -76,6 +83,9 @@ typedef struct {
     int64_t timers_fired;
     int64_t tasks_recycled;
     int64_t slab_slots_allocated;
+    int64_t blocking_threads_alive;
+    int64_t blocking_threads_idle;
+    int64_t blocking_queue_depth;
 } baguio_metrics_t;
 
 /* Per-worker observability metrics (all 8-byte fields, packed). */
@@ -177,7 +187,36 @@ int64_t  baguio_join_wait_bytes(uint64_t rt_handle, uint64_t task_id, gs_rref ou
 bool     baguio_join_try_bytes(uint64_t rt_handle, uint64_t task_id, gs_rref out, int64_t *status_out);
 bool     baguio_join_try_raw(uint64_t rt_handle, uint64_t task_id, int64_t *val_out, int64_t *status_out);
 bool     baguio_join_register_waker(uint64_t rt_handle, uint64_t target_task_id, uint64_t waiter_task_id);
+int64_t  baguio_join_register_coro_waker(uint64_t rt_handle, uint64_t target_task_id, uint64_t c_handle, int64_t worker_id, int64_t slot_id);
 void     baguio_task_release(uint64_t rt_handle, uint64_t task_id);
+
+/* --------------------------------------------------------------------------
+ * Dedicated Blocking Thread Pool & block_in_place (src/baguio_blocking.c)
+ * -------------------------------------------------------------------------- */
+void     baguio_sleep_ns(int64_t ns);
+
+/* Lane A: Native C blocking OS thread pool (used by C subsystems & async fs) */
+uint64_t baguio_spawn_blocking_native(uint64_t rt_handle, int64_t from_worker,
+                                      baguio_blocking_fn_t fn, void *user_ctx);
+uint64_t baguio_spawn_blocking_sleep_ms(uint64_t rt_handle, int64_t from_worker,
+                                        int64_t delay_ms, int64_t result_val);
+
+/* Lane B: Goose `thread_fn` dynamic blocking pool coordinator */
+uint64_t baguio_blocking_enqueue_raw(uint64_t rt_handle, int64_t from_worker,
+                                     uint64_t tag, int64_t arg0, int64_t arg1,
+                                     int64_t *spawn_slot_out);
+uint64_t baguio_blocking_enqueue_bytes(uint64_t rt_handle, int64_t from_worker,
+                                       uint64_t tag, baguio_bytes_t payload,
+                                       int64_t *spawn_slot_out);
+void     baguio_blocking_register_goose_tid(uint64_t rt_handle, int64_t slot_id, int64_t tid);
+bool     baguio_blocking_next_goose(uint64_t rt_handle, int64_t slot_id, baguio_popped_t *out);
+void     baguio_blocking_finish_if_running(uint64_t rt_handle, uint64_t task_id);
+bool     baguio_blocking_pop_exited_tid(uint64_t rt_handle, int64_t *tid_out);
+bool     baguio_blocking_wait_goose_exit(uint64_t rt_handle);
+
+/* Offload current worker's LIFO + local deque tasks to global queue before blocking */
+int64_t  baguio_block_in_place_enter(uint64_t rt_handle, int64_t worker_id);
+void     baguio_block_in_place_exit(uint64_t rt_handle, int64_t worker_id);
 
 /* --------------------------------------------------------------------------
  * Integrated monotonic clock & timer driver

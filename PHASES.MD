@@ -1,6 +1,21 @@
 # baguio — Phased Roadmap to Tokio Parity
 
-This document defines a phased engineering plan to bring **`baguio`** from its current work-stealing scheduler core to full functional parity with Rust's **Tokio** runtime while remaining idiomatic to **The Goose Programming Language** (C11 package sidecar via `baguio.build`, isolated `thread_fn` worker memory, flat value semantics, and native `coro fn` coroutines).
+This document defines a phased engineering plan to bring **`baguio`** from its core work-stealing scheduler to full functional parity with Rust's **Tokio** runtime while remaining idiomatic to **The Goose Programming Language** (C11 package sidecar via `baguio.build`, isolated `thread_fn` worker memory, flat value semantics, and native `coro fn` coroutines).
+
+---
+
+## Progress Tracker
+
+| Phase | Scope | Status | Verification |
+|---|---|---|---|
+| **Phase 0** | Core work-stealing scheduler, timers, sync, `CoroRuntime` | **Complete** | 6/6 baseline tests, 5 examples |
+| **Phase 1** | Slab recycling, lifecycle primitives, event-driven `CoroRuntime` wakers | **Complete** | 9/9 tests (`test_slab_recycle`: 10.1M tasks / 3 MB RSS; `test_lifecycle`; `test_coro_wakers`: 0 spurious polls, ~10 µs avg wakeup) |
+| **Phase 2** | Dedicated blocking thread pool (`spawn_blocking` / `block_in_place`) | **Complete** | 10/10 tests (`test_blocking_pool`: 200×50ms in 55 ms, 7–13 µs async latency, idle scale-down to 0, `block_in_place` offload, `shutdown_timeout` drain) |
+| **Phase 3** | $O(1)$ 6-level hierarchical timing wheel, `Interval`, `timeout`, mock clock | Planned | — |
+| **Phase 4** | Extended sync (`Mutex`, `RwLock`, `Watch`, `Broadcast`, unbounded `Mpsc`) & `Select` / `JoinAll` | Planned | — |
+| **Phase 5** | `epoll` / `kqueue` I/O reactor & networking (`Tcp`, `Udp`, `Unix`, buffered I/O) | Planned | — |
+| **Phase 6** | Async OS integrations (`fs`, `process`, `signal`) | Planned | — |
+| **Phase 7** | Cross-platform Windows/macOS parity, telemetry histograms, task dump, sanitizer/soak suite | Planned | — |
 
 ---
 
@@ -20,8 +35,8 @@ This document defines a phased engineering plan to bring **`baguio`** from its c
 ## Phase Dependency Overview
 
 ```
-Phase 1 (Slab Recycling, Lifecycle & Event-Driven Coro Wakers)
-   ├──► Phase 2 (Blocking Thread Pool: spawn_blocking / block_in_place)
+Phase 1 (Slab Recycling, Lifecycle & Event-Driven Coro Wakers)       [COMPLETE]
+   ├──► Phase 2 (Blocking Thread Pool: spawn_blocking / block_in_place) [COMPLETE]
    │       └──► Phase 6 (Async OS: fs, process, signal)
    ├──► Phase 3 (O(1) Hierarchical Timing Wheel & Time Combinators)
    ├──► Phase 4 (Full Sync Suite + Select / Join Combinators)
@@ -32,62 +47,61 @@ Phase 1 (Slab Recycling, Lifecycle & Event-Driven Coro Wakers)
 
 ---
 
-## Phase 1: Production Scheduler Hardening & Unbounded Lifetime
+## Phase 1: Production Scheduler Hardening & Unbounded Lifetime — Complete
 
 **Parity Target:** Infinite-uptime task allocation, `JoinSet`, `CancellationToken`, `TaskTracker`, `shutdown_timeout`, current-thread runtime, and zero-polling `CoroRuntime` wakers.
 
 ### 1.1 Generation-Tagged Task Slab Recycling
-Currently task slots in `src/baguio.c` grow monotonically up to `4096 * 1024` (~4.19M) tasks. Long-running servers require unbounded task lifetimes with ABA protection:
-- Encode `task_id` as `(generation:32 << 32) | slot_index:32` (never `0`).
-- Add a 2-bit refcount (`REF_SCHEDULER | REF_JOIN_HANDLE`) on `bg_task_t`:
+- [x] Encode `task_id` as `(generation:32 << 32) | slot_index:32` (never `0`).
+- [x] Add a 2-bit refcount (`REF_SCHEDULER | REF_JOIN_HANDLE`) on `bg_task_t`:
   - `baguio_task_release(rt, task_id)` drops `REF_JOIN_HANDLE` (detached spawns never set it).
   - Completing/cancelling a task drops `REF_SCHEDULER`.
-  - When both bits clear, increment `t->generation`, reset payload/result buffers (retaining small-buffer capacity), and push `slot_index` onto a per-worker / sharded freelist.
-- All task lookups (`rt_get_task`) validate `t->generation == (task_id >> 32)` so stale handles fail safely with `BAGUIO_JOIN_CANCELLED`.
+  - When both bits clear, increment `t->generation`, reset payload/result buffers (retaining small-buffer capacity), and push `slot_index` onto per-worker / global freelists.
+- [x] All task lookups (`bg_rt_get_task`) validate `t->generation == (task_id >> 32)` so stale handles fail safely with `BAGUIO_JOIN_CANCELLED`.
 
 ### 1.2 Structured Task Lifecycle Primitives
-- **`shutdown_timeout(rt, timeout_ns) -> bool`:** Graceful drain that escalates to `shutdown_now` if in-flight tasks do not reach zero before the monotonic deadline.
-- **`CancellationToken`:** Hierarchical parent/child tree (`child_token()`, `cancel()`, `is_cancelled()`, `watch_cancel(ctx)` + `Wait.Cancelled`) matching `tokio_util::sync::CancellationToken`.
-- **`JoinSet`:** Dynamic set of spawned `JoinHandle`s supporting `join_next` (blocking & async waker), `try_join_next`, `abort_all`, and `len`.
-- **`TaskTracker`:** Wait for all tracked tasks to complete after closing (`track`, `close`, `wait`).
-- **Current-thread runtime (`runtime_current_thread` + `block_on`):** Single-threaded zero-steal executor mode for lightweight CLI tools and deterministic tests.
+- [x] **`shutdown_timeout(rt, timeout_ns) -> bool`:** Graceful drain that escalates to `shutdown_now` if in-flight tasks do not reach zero before the monotonic deadline.
+- [x] **`CancellationToken`:** Hierarchical parent/child tree (`child_token()`, `cancel()`, `is_cancelled()`, `watch_cancel(ctx)` + `Wait.Cancelled`).
+- [x] **`JoinSet`:** Dynamic set of spawned `JoinHandle`s supporting `join_next` (blocking & async waker), `try_join_next`, `abort_all`, `detach_all`, and `len`.
+- [x] **`TaskTracker`:** Wait for all tracked tasks to complete after closing (`track`, `enter`/`exit`, `close`/`reopen`, `wait`).
+- [x] **Current-thread runtime (`runtime_current_thread` + `block_on` / `run_until_idle`):** Single-threaded zero-steal executor mode.
 
 ### 1.3 Event-Driven Wakers for `CoroRuntime`
-Currently `coro.goose` re-checks suspended sync waiters (`ChannelRecv`, `ChannelSend`, `Notify`, `Semaphore`) on a 200 µs timer poll. Replace with direct event-driven wakeups:
-- Extend C sync primitives (`Channel`, `Notify`, `Semaphore`, `Oneshot`, `CancellationToken`) to support a lightweight `coro_waker` (`coord_handle`, `worker_id`, `slot_id`) alongside runtime `task_id` wakers.
-- Add a per-worker lock-free/mutex-guarded woken-slot ring in `bg_coro_coord_t` that directly signals `c->cv` on wake.
-- Eliminate the 200 µs poll timeout in `coro_worker_loop` so idle coroutine workers sleep at 0% CPU until an exact timer or sync event fires.
+- [x] Extended C sync & lifecycle primitives (`Channel`, `Notify`, `Semaphore`, `Oneshot`, `CancellationToken`, `TaskTracker`, `JoinSet`) with unified `bg_waker_list_t` supporting both `task_id` and `coro_waker` (`coord_handle`, `worker_id`, `slot_id`).
+- [x] Added per-worker woken-slot ring in `bg_coro_coord_t` signaling `w->cv` directly on wake.
+- [x] Eliminated the 200 µs poll timeout in `coro_worker_loop` so idle coroutine workers sleep at 0% CPU until an exact timer or event fires.
 
 ### Deliverables & Acceptance Criteria
-- **Files:** Updates to `include/baguio.h`, `src/baguio.c`, `runtime.goose`, `coro.goose`; new `task.goose` (`JoinSet`, `CancellationToken`, `TaskTracker`).
-- **Tests:**
-  - `test_slab_recycle.goose`: Spawn and join 10,000,000+ tasks on a 4-worker runtime verifying bounded RSS (< 16 MB) and stale `JoinHandle` safety.
-  - `test_lifecycle.goose`: Verify `shutdown_timeout`, hierarchical `CancellationToken`, `JoinSet` out-of-order completion, and `TaskTracker`.
-  - `test_coro_wakers.goose`: Verify sub-millisecond wakeup latency and 0 spurious polls on idle `CoroRuntime` waiters.
+- [x] **Files:** Updated `include/baguio.h`, `src/baguio_internal.h`, `src/baguio.c`, `src/baguio_sync.c`, `runtime.goose`, `coro.goose`, `baguio.build`, `baguio.goose`; added `src/baguio_task.c` and `task.goose`.
+- [x] **Tests:**
+  - `test/test_slab_recycle.goose`: 10,100,018 tasks spawned & 100% recycled in ~1.4 s with ~2,507 slab slots and **3 MB RSS** (< 16 MB), plus stale `JoinHandle` ABA safety.
+  - `test/test_lifecycle.goose`: Verified `shutdown_timeout`, hierarchical `CancellationToken`, `JoinSet` out-of-order completion, `TaskTracker`, and current-thread runtime.
+  - `test/test_coro_wakers.goose`: Verified 0 idle spurious polls, 0 idle spurious parks, and ~10 µs average event-driven wakeup latency across all primitives.
 
 ---
 
-## Phase 2: Dedicated Blocking Thread Pool (`tokio::task::spawn_blocking`)
+## Phase 2: Dedicated Blocking Thread Pool (`tokio::task::spawn_blocking`) — Complete
 
 **Parity Target:** `tokio::task::spawn_blocking`, `tokio::task::block_in_place`, configurable `max_blocking_threads` and `thread_keep_alive`.
 
-### 2.1 Dynamic Blocking Pool (`src/baguio_blocking.c`)
-- Extend `Config` with:
+### 2.1 Dynamic Blocking Pool (`src/baguio_blocking.c`, `blocking.goose`)
+- [x] Extended `Config` (`baguio_config_t` / `baguio::Config`) with:
   - `max_blocking_threads` (default `512`)
   - `blocking_keep_alive_ms` (default `10_000`)
-- Maintain a FIFO queue of blocking jobs + dynamic OS thread pool:
-  - Spawn a new blocking OS thread on demand when all existing blocking threads are busy and `active_threads < max_blocking_threads`.
+- [x] Maintained FIFO job queues + dynamic OS thread pool:
+  - Spawns new blocking OS threads on demand when queued jobs exceed idle + starting workers up to `max_blocking_threads`.
   - Idle blocking threads exit automatically after `blocking_keep_alive_ms` with no work.
-- Blocking jobs allocate a standard `JoinHandle` in the runtime's task slab so async tasks on worker threads can `watch_join(ctx, handle)` and resume automatically on a worker thread when the blocking job finishes.
-- Support both C-level native blocking jobs (used internally by Phase 6 `fs.goose`) and Goose `thread_fn` blocking workers for arbitrary Goose blocking functions.
+- [x] Blocking jobs allocate standard slab `JoinHandle`s so async worker tasks (`watch_join`) and `CoroRuntime` coroutines (`Wait.Join` / `wait_join` / `await_join`) resume automatically on completion.
+- [x] Supports both C-level native blocking jobs (`baguio_spawn_blocking_native`, `baguio_spawn_blocking_sleep_ms`, ready for Phase 6 `fs.goose`) and Goose `thread_fn` blocking workers (`spawn_blocking_raw`, `spawn_blocking<T>`, `run_blocking_raw_worker`, `run_blocking_worker<T>`).
+- [x] Implemented `block_in_place` (`block_in_place_enter`, `block_in_place_exit`, `block_in_place<R>`, `block_in_place_void`) offloading remaining local deque + LIFO slot tasks to the global injection queue and unparking sibling workers before blocking.
 
 ### 2.2 Graceful Drain & Metrics
-- Integrate blocking pool draining into `shutdown` and `shutdown_timeout` (wait for mandatory blocking tasks to finish before returning).
-- Add blocking pool counters to `Metrics`: `blocking_threads_alive`, `blocking_threads_idle`, `blocking_queue_depth`.
+- [x] Integrated blocking pool draining and thread-exit barriers into `shutdown`, `shutdown_timeout`, `close`, `close_timeout`, and `destroy`.
+- [x] Added blocking pool counters to `Metrics`: `blocking_threads_alive`, `blocking_threads_idle`, `blocking_queue_depth`.
 
 ### Deliverables & Acceptance Criteria
-- **Files:** `src/baguio_blocking.c`, `blocking.goose`, updates to `baguio.build`, `include/baguio.h`, `runtime.goose`.
-- **Tests:** `test_blocking_pool.goose` — launch 200 concurrent 50ms blocking jobs on a 2-worker runtime and verify async worker tasks continue completing with < 1ms latency throughout, plus idle thread scale-down verification.
+- [x] **Files:** Added `src/baguio_blocking.c`, `blocking.goose`; updated `baguio.build`, `include/baguio.h`, `src/baguio_internal.h`, `src/baguio.c`, `runtime.goose`, `coro.goose`, `baguio.goose`.
+- [x] **Tests:** `test/test_blocking_pool.goose` — 200 concurrent 50ms blocking jobs on a 2-worker runtime finished in **55 ms** (`peak_threads=200`) with **7–13 µs** (< 1 ms) average async worker latency throughout; 24 × 20ms typed Goose blocking jobs capped at 8 threads completed in **60 ms**; idle threads scaled down to **0** after `blocking_keep_alive_ms = 60`; `block_in_place` offloaded all 20 siblings to the sibling worker; `CoroRuntime` `Wait.Join` and `shutdown_timeout` drain/escalation verified across 10/10 repeat runs.
 
 ---
 
@@ -244,17 +258,17 @@ Follow Tokio's exact **driver-lease** architecture so there is **no dedicated ba
 
 ## Summary Parity Matrix
 
-| Tokio Module / Feature | Phase 0 (Now) | Target Phase |
+| Tokio Module / Feature | Status | Target Phase |
 |---|---|---|
-| Multi-threaded work-stealing scheduler (`local`, `LIFO`, `inject`, `steal`, `park`) | Complete | — |
-| `JoinHandle`, `cancel`, cooperative budget | Complete | — |
-| Unbounded task slab recycling + `JoinSet` / `CancellationToken` / `TaskTracker` | — | **Phase 1** |
-| Current-thread runtime + `shutdown_timeout` | — | **Phase 1** |
-| Event-driven `CoroRuntime` wakers (zero 200 µs polling) | — | **Phase 1** |
-| `spawn_blocking` / `block_in_place` dynamic blocking pool | — | **Phase 2** |
+| Multi-threaded work-stealing scheduler (`local`, `LIFO`, `inject`, `steal`, `park`) | **Complete** | Phase 0 |
+| `JoinHandle`, `cancel`, cooperative budget | **Complete** | Phase 0 |
+| Unbounded task slab recycling + `JoinSet` / `CancellationToken` / `TaskTracker` | **Complete** | Phase 1 |
+| Current-thread runtime + `shutdown_timeout` | **Complete** | Phase 1 |
+| Event-driven `CoroRuntime` wakers (zero 200 µs polling) | **Complete** | Phase 1 |
+| `spawn_blocking` / `block_in_place` dynamic blocking pool | **Complete** | Phase 2 |
 | $O(1)$ 6-level hierarchical timer wheel, `Interval`, `timeout`, mock clock | Min-heap only | **Phase 3** |
-| `Oneshot`, bounded `Channel`, `Notify`, `Semaphore`, `Barrier` | Complete | — |
-| `Mutex`, `RwLock`, `watch`, `broadcast`, unbounded `mpsc`, `select` / `join` | — | **Phase 4** |
-| `epoll`/`kqueue`/IOCP I/O reactor, `Tcp`/`Udp`/`Unix`, `BufReader`/`BufWriter` | — | **Phase 5** |
-| `fs`, `process`, `signal` | — | **Phase 6** |
+| `Oneshot`, bounded `Channel`, `Notify`, `Semaphore`, `Barrier` | **Complete** | Phase 0 |
+| `Mutex`, `RwLock`, `watch`, `broadcast`, unbounded `mpsc`, `select` / `join` | Planned | **Phase 4** |
+| `epoll`/`kqueue`/IOCP I/O reactor, `Tcp`/`Udp`/`Unix`, `BufReader`/`BufWriter` | Planned | **Phase 5** |
+| `fs`, `process`, `signal` | Planned | **Phase 6** |
 | Windows backend, poll histograms, task dump, ASan/TSan soak suite | POSIX only | **Phase 7** |

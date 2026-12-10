@@ -15,6 +15,7 @@ TESTS=(
     test_slab_recycle
     test_lifecycle
     test_coro_wakers
+    test_blocking_pool
 )
 
 BUILT_BINS=()
