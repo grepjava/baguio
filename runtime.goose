@@ -11,7 +11,8 @@ import std;
 const WAKE_READY: i64     = 0;
 const WAKE_TIMEOUT: i64   = 1;
 const WAKE_CLOSED: i64    = 2;
-const WAKE_CANCELLED: i64 = 3;
+const WAKE_CANCELLED: i64   = 3;
+const WAKE_SELECT_FLAG: i64 = 1073741824; // 1 << 30
 
 const JOIN_PENDING: i64   = 0;
 const JOIN_COMPLETED: i64 = 1;
@@ -21,6 +22,7 @@ const CH_OK: i64          = 0;
 const CH_EMPTY: i64       = 1;
 const CH_FULL: i64        = 2;
 const CH_CLOSED: i64      = 3;
+const CH_LAGGED: i64      = 4;
 
 const CORO_WAIT_PARKED: i64    = 0;
 const CORO_WAIT_READY: i64     = 1;

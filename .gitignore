@@ -10,6 +10,8 @@ test/test_lifecycle
 test/test_coro_wakers
 test/test_blocking_pool
 test/test_timer_wheel
+test/test_sync_extended
+test/test_select
 examples/quickstart
 examples/work_stealing_demo
 examples/coro_runtime

@@ -111,7 +111,8 @@ typedef struct {
 #define BAGUIO_WAKE_READY     0
 #define BAGUIO_WAKE_TIMEOUT   1
 #define BAGUIO_WAKE_CLOSED    2
-#define BAGUIO_WAKE_CANCELLED 3
+#define BAGUIO_WAKE_CANCELLED   3
+#define BAGUIO_WAKE_SELECT_FLAG (1LL << 30)
 
 /* Join status constants */
 #define BAGUIO_JOIN_PENDING   0
@@ -123,6 +124,38 @@ typedef struct {
 #define BAGUIO_CH_EMPTY       1
 #define BAGUIO_CH_FULL        2
 #define BAGUIO_CH_CLOSED      3
+#define BAGUIO_CH_LAGGED      4
+
+/* Multi-branch Select kinds */
+#define BAGUIO_SELECT_MAX_BRANCHES 16
+#define BAGUIO_SEL_CHAN_RECV       1
+#define BAGUIO_SEL_CHAN_SEND       2
+#define BAGUIO_SEL_UNBOUNDED_RECV  3
+#define BAGUIO_SEL_ONESHOT         4
+#define BAGUIO_SEL_NOTIFY          5
+#define BAGUIO_SEL_WATCH           6
+#define BAGUIO_SEL_BROADCAST       7
+#define BAGUIO_SEL_MUTEX           8
+#define BAGUIO_SEL_RW_READ         9
+#define BAGUIO_SEL_RW_WRITE       10
+#define BAGUIO_SEL_CANCEL         11
+#define BAGUIO_SEL_JOIN           12
+#define BAGUIO_SEL_TIMEOUT_AT     13
+
+#pragma pack(push, 1)
+typedef struct {
+    int64_t  kind;
+    uint64_t handle;
+    uint64_t extra;
+} baguio_select_branch_t;
+
+typedef struct {
+    uint64_t               rt_handle;
+    int64_t                biased;
+    int64_t                len;
+    baguio_select_branch_t branches[BAGUIO_SELECT_MAX_BRANCHES];
+} baguio_select_spec_t;
+#pragma pack(pop)
 
 /* Coroutine event-driven wait registration outcomes */
 #define BAGUIO_CORO_WAIT_PARKED    0
@@ -343,6 +376,85 @@ uint64_t baguio_barrier_create(uint64_t rt_handle, int64_t parties);
 void     baguio_barrier_destroy(uint64_t b_handle);
 bool     baguio_barrier_wait_blocking(uint64_t b_handle);
 int64_t  baguio_barrier_arrive_async(uint64_t b_handle, int64_t from_worker, uint64_t task_id);
+
+/* Async Mutex (fair FIFO queue with ownership handoff) */
+uint64_t baguio_mutex_create(uint64_t rt_handle);
+void     baguio_mutex_destroy(uint64_t m_handle);
+bool     baguio_mutex_try_lock(uint64_t m_handle);
+void     baguio_mutex_lock_blocking(uint64_t m_handle);
+void     baguio_mutex_unlock(uint64_t m_handle, int64_t from_worker);
+bool     baguio_mutex_register_waker(uint64_t m_handle, uint64_t task_id);
+int64_t  baguio_mutex_register_coro_waker(uint64_t m_handle, uint64_t c_handle, int64_t worker_id, int64_t slot_id);
+
+/* Async RwLock (fair reader/writer queue preventing writer starvation) */
+uint64_t baguio_rwlock_create(uint64_t rt_handle);
+void     baguio_rwlock_destroy(uint64_t rw_handle);
+bool     baguio_rwlock_try_read(uint64_t rw_handle);
+bool     baguio_rwlock_try_write(uint64_t rw_handle);
+void     baguio_rwlock_read_blocking(uint64_t rw_handle);
+void     baguio_rwlock_write_blocking(uint64_t rw_handle);
+void     baguio_rwlock_read_unlock(uint64_t rw_handle, int64_t from_worker);
+void     baguio_rwlock_write_unlock(uint64_t rw_handle, int64_t from_worker);
+bool     baguio_rwlock_register_read_waker(uint64_t rw_handle, uint64_t task_id);
+bool     baguio_rwlock_register_write_waker(uint64_t rw_handle, uint64_t task_id);
+int64_t  baguio_rwlock_register_read_coro_waker(uint64_t rw_handle, uint64_t c_handle, int64_t worker_id, int64_t slot_id);
+int64_t  baguio_rwlock_register_write_coro_waker(uint64_t rw_handle, uint64_t c_handle, int64_t worker_id, int64_t slot_id);
+
+/* Watch channel (single-value monotonic version state broadcast) */
+uint64_t baguio_watch_create_raw(uint64_t rt_handle, int64_t init_val);
+uint64_t baguio_watch_create_bytes(uint64_t rt_handle, baguio_bytes_t init_data);
+void     baguio_watch_destroy(uint64_t w_handle);
+bool     baguio_watch_send_raw(uint64_t w_handle, int64_t from_worker, int64_t val);
+bool     baguio_watch_send_bytes(uint64_t w_handle, int64_t from_worker, baguio_bytes_t data);
+void     baguio_watch_close(uint64_t w_handle, int64_t from_worker);
+bool     baguio_watch_is_closed(uint64_t w_handle);
+uint64_t baguio_watch_version(uint64_t w_handle);
+bool     baguio_watch_borrow_raw(uint64_t w_handle, int64_t *val_out, uint64_t *ver_out);
+bool     baguio_watch_borrow_bytes(uint64_t w_handle, gs_rref out, uint64_t *ver_out);
+bool     baguio_watch_changed_blocking(uint64_t w_handle, uint64_t seen_version, uint64_t *new_ver_out);
+bool     baguio_watch_register_waker(uint64_t w_handle, uint64_t seen_version, uint64_t task_id);
+int64_t  baguio_watch_register_coro_waker(uint64_t w_handle, uint64_t seen_version, uint64_t c_handle, int64_t worker_id, int64_t slot_id);
+
+/* Broadcast channel (fixed-capacity ring buffer with per-receiver cursor & lag) */
+uint64_t baguio_broadcast_create(uint64_t rt_handle, int64_t capacity);
+void     baguio_broadcast_destroy(uint64_t bc_handle);
+void     baguio_broadcast_close(uint64_t bc_handle, int64_t from_worker);
+bool     baguio_broadcast_is_closed(uint64_t bc_handle);
+uint64_t baguio_broadcast_subscribe(uint64_t bc_handle);
+int64_t  baguio_broadcast_send_raw(uint64_t bc_handle, int64_t from_worker, int64_t val);
+int64_t  baguio_broadcast_send_bytes(uint64_t bc_handle, int64_t from_worker, baguio_bytes_t data);
+int64_t  baguio_broadcast_try_recv_raw(uint64_t bc_handle, uint64_t *next_seq_inout, int64_t *val_out, int64_t *lagged_out);
+int64_t  baguio_broadcast_try_recv_bytes(uint64_t bc_handle, uint64_t *next_seq_inout, gs_rref out, int64_t *lagged_out);
+int64_t  baguio_broadcast_recv_blocking_raw(uint64_t bc_handle, uint64_t *next_seq_inout, int64_t *val_out, int64_t *lagged_out);
+int64_t  baguio_broadcast_recv_blocking_bytes(uint64_t bc_handle, uint64_t *next_seq_inout, gs_rref out, int64_t *lagged_out);
+bool     baguio_broadcast_register_waker(uint64_t bc_handle, uint64_t next_seq, uint64_t task_id);
+int64_t  baguio_broadcast_register_coro_waker(uint64_t bc_handle, uint64_t next_seq, uint64_t c_handle, int64_t worker_id, int64_t slot_id);
+
+/* Unbounded MPSC channel (segmented 32-item chunked linked queue) */
+uint64_t baguio_unbounded_create(uint64_t rt_handle);
+void     baguio_unbounded_destroy(uint64_t ch_handle);
+void     baguio_unbounded_close(uint64_t ch_handle, int64_t from_worker);
+bool     baguio_unbounded_is_closed(uint64_t ch_handle);
+int64_t  baguio_unbounded_len(uint64_t ch_handle);
+int64_t  baguio_unbounded_send_raw(uint64_t ch_handle, int64_t from_worker, int64_t val);
+int64_t  baguio_unbounded_send_bytes(uint64_t ch_handle, int64_t from_worker, baguio_bytes_t data);
+int64_t  baguio_unbounded_try_recv_raw(uint64_t ch_handle, int64_t *val_out);
+int64_t  baguio_unbounded_try_recv_bytes(uint64_t ch_handle, gs_rref out);
+int64_t  baguio_unbounded_recv_blocking_raw(uint64_t ch_handle, int64_t *val_out);
+int64_t  baguio_unbounded_recv_blocking_bytes(uint64_t ch_handle, gs_rref out);
+bool     baguio_unbounded_register_recv_waker(uint64_t ch_handle, uint64_t task_id);
+int64_t  baguio_unbounded_register_recv_coro_waker(uint64_t ch_handle, uint64_t c_handle, int64_t worker_id, int64_t slot_id);
+
+/* --------------------------------------------------------------------------
+ * Multi-Branch Select Combinator (src/baguio_select.c)
+ * -------------------------------------------------------------------------- */
+/* Returns winning branch index (>= 0) + reason_out if immediately ready, or -1 if parked. */
+int64_t  baguio_select_watch_task(const baguio_select_spec_t *spec, uint64_t task_id, int64_t *reason_out);
+int64_t  baguio_select_watch_coro(const baguio_select_spec_t *spec, uint64_t c_handle,
+                                  int64_t worker_id, int64_t slot_id,
+                                  int64_t *reason_out, uint64_t *sel_handle_out);
+bool     baguio_select_cancel_handle(uint64_t sel_handle, int64_t branch_idx, int64_t reason);
+void     baguio_select_release_handle(uint64_t sel_handle);
 
 /* --------------------------------------------------------------------------
  * Coroutine Work-Stealing Coordinator (used by baguio.coro)

@@ -66,15 +66,17 @@ static inline uint64_t bg_rotr64(uint64_t x, uint32_t r) {
 }
 
 typedef struct {
-    int64_t  deadline_ns;
-    uint64_t when_ms;
-    uint64_t task_id;
-    uint32_t gen;
-    uint32_t prev;
-    uint32_t next;
-    uint8_t  state;
-    uint8_t  level;
-    uint8_t  slot;
+    int64_t               deadline_ns;
+    uint64_t              when_ms;
+    uint64_t              task_id;
+    struct bg_select_set *select_set;
+    int64_t               select_branch;
+    uint32_t              gen;
+    uint32_t              prev;
+    uint32_t              next;
+    uint8_t               state;
+    uint8_t               level;
+    uint8_t               slot;
 } bg_timer_node_t;
 
 typedef struct {
@@ -221,6 +223,8 @@ static inline void tw_free_node_locked(struct bg_timer_wheel *tw, uint32_t idx) 
     if (n->gen == 0u) n->gen = 1u;
     n->state = BG_TIMER_FREE;
     n->task_id = 0;
+    n->select_set = NULL;
+    n->select_branch = -1;
     n->prev = BG_TIMER_NIL;
     n->next = tw->free_head;
     tw->free_head = idx;
@@ -321,8 +325,17 @@ void bg_timer_wheel_destroy(struct bg_timer_wheel *tw) {
     if (!tw) return;
     bg_mutex_lock(&tw->mu);
     for (uint32_t c = 0; c < tw->num_chunks; c++) {
-        free(tw->chunks[c]);
-        tw->chunks[c] = NULL;
+        bg_timer_node_t *chunk = tw->chunks[c];
+        if (chunk) {
+            for (uint32_t i = 0; i < BG_TIMER_CHUNK_SIZE; i++) {
+                if (chunk[i].state != BG_TIMER_FREE && chunk[i].select_set) {
+                    bg_select_unref(chunk[i].select_set);
+                    chunk[i].select_set = NULL;
+                }
+            }
+            free(chunk);
+            tw->chunks[c] = NULL;
+        }
     }
     tw->num_chunks = 0u;
     bg_mutex_unlock(&tw->mu);
@@ -516,7 +529,7 @@ int64_t baguio_time_advance_ns(uint64_t rt_handle, int64_t delta_ns) {
 
 static uint64_t tw_insert_impl(bg_runtime_t *rt, struct bg_timer_wheel *tw,
                                int64_t deadline_ns, bool relative, int64_t delay_ns,
-                               uint64_t task_id) {
+                               uint64_t task_id, struct bg_select_set *sel, int64_t branch) {
     bool earlier = false;
     uint64_t timer_id = 0;
 
@@ -535,9 +548,11 @@ static uint64_t tw_insert_impl(bg_runtime_t *rt, struct bg_timer_wheel *tw,
 
     uint32_t idx = tw_alloc_node_locked(tw);
     bg_timer_node_t *n = tw_node(tw, idx);
-    n->deadline_ns = deadline_ns;
-    n->task_id     = task_id;
-    timer_id       = tw_pack_id(n->gen, idx);
+    n->deadline_ns   = deadline_ns;
+    n->task_id       = task_id;
+    n->select_set    = sel;
+    n->select_branch = branch;
+    timer_id         = tw_pack_id(n->gen, idx);
 
     if (deadline_ns <= cur_now) {
         n->when_ms = tw->elapsed_ms;
@@ -570,7 +585,7 @@ uint64_t baguio_timer_at_ns(uint64_t rt_handle, int64_t deadline_ns, uint64_t ta
     if (!rt) return 0;
     struct bg_timer_wheel *tw = bg_rt_get_timer_wheel(rt);
     if (!tw) return 0;
-    return tw_insert_impl(rt, tw, deadline_ns, false, 0, task_id);
+    return tw_insert_impl(rt, tw, deadline_ns, false, 0, task_id, NULL, -1);
 }
 
 uint64_t baguio_timer_after_ns(uint64_t rt_handle, int64_t delay_ns, uint64_t task_id) {
@@ -578,7 +593,17 @@ uint64_t baguio_timer_after_ns(uint64_t rt_handle, int64_t delay_ns, uint64_t ta
     if (!rt) return 0;
     struct bg_timer_wheel *tw = bg_rt_get_timer_wheel(rt);
     if (!tw) return 0;
-    return tw_insert_impl(rt, tw, 0, true, delay_ns, task_id);
+    return tw_insert_impl(rt, tw, 0, true, delay_ns, task_id, NULL, -1);
+}
+
+uint64_t bg_timer_at_ns_select(uint64_t rt_handle, int64_t deadline_ns,
+                               struct bg_select_set *sel, int64_t branch) {
+    bg_runtime_t *rt = bg_rt_from_handle(rt_handle);
+    if (!rt || !sel) return 0;
+    struct bg_timer_wheel *tw = bg_rt_get_timer_wheel(rt);
+    if (!tw) return 0;
+    bg_select_ref(sel);
+    return tw_insert_impl(rt, tw, deadline_ns, false, 0, 0, sel, branch);
 }
 
 bool baguio_timer_cancel(uint64_t rt_handle, uint64_t timer_id) {
@@ -592,10 +617,13 @@ bool baguio_timer_cancel(uint64_t rt_handle, uint64_t timer_id) {
     if (gen == 0u) return false;
 
     bool found = false;
+    struct bg_select_set *sel_to_unref = NULL;
     bg_mutex_lock(&tw->mu);
     if (idx < tw->next_idx) {
         bg_timer_node_t *n = tw_node(tw, idx);
         if (n->gen == gen && n->state != BG_TIMER_FREE) {
+            sel_to_unref = n->select_set;
+            n->select_set = NULL;
             if (n->state == BG_TIMER_IMMEDIATE) {
                 tw_slot_unlink(tw, &tw->immediate, idx);
             } else {
@@ -613,6 +641,9 @@ bool baguio_timer_cancel(uint64_t rt_handle, uint64_t timer_id) {
         }
     }
     bg_mutex_unlock(&tw->mu);
+    if (sel_to_unref) {
+        bg_select_unref(sel_to_unref);
+    }
     return found;
 }
 
@@ -622,7 +653,12 @@ int64_t baguio_timer_fire_due(uint64_t rt_handle, int64_t from_worker) {
     struct bg_timer_wheel *tw = bg_rt_get_timer_wheel(rt);
     if (!tw) return 0;
 
-    uint64_t due_tasks[64];
+    typedef struct {
+        uint64_t              task_id;
+        struct bg_select_set *sel;
+        int64_t               branch;
+    } due_item_t;
+    due_item_t due[64];
     int64_t total_fired = 0;
 
     for (;;) {
@@ -637,7 +673,11 @@ int64_t baguio_timer_fire_due(uint64_t rt_handle, int64_t from_worker) {
             uint32_t idx = tw->immediate.head;
             bg_timer_node_t *n = tw_node(tw, idx);
             tw_slot_unlink(tw, &tw->immediate, idx);
-            due_tasks[batch++] = n->task_id;
+            due[batch].task_id = n->task_id;
+            due[batch].sel     = n->select_set;
+            due[batch].branch  = n->select_branch;
+            n->select_set      = NULL;
+            batch++;
             if (tw->active_count > 0) tw->active_count--;
             tw_free_node_locked(tw, idx);
         }
@@ -696,7 +736,11 @@ int64_t baguio_timer_fire_due(uint64_t rt_handle, int64_t from_worker) {
                     uint32_t idx = s->head;
                     bg_timer_node_t *n = tw_node(tw, idx);
                     tw_slot_unlink(tw, s, idx);
-                    due_tasks[batch++] = n->task_id;
+                    due[batch].task_id = n->task_id;
+                    due[batch].sel     = n->select_set;
+                    due[batch].branch  = n->select_branch;
+                    n->select_set      = NULL;
+                    batch++;
                     if (tw->active_count > 0) tw->active_count--;
                     tw_free_node_locked(tw, idx);
                 }
@@ -712,7 +756,11 @@ int64_t baguio_timer_fire_due(uint64_t rt_handle, int64_t from_worker) {
                     uint32_t next_idx = n->next;
                     if (n->deadline_ns <= cur_now) {
                         tw_slot_unlink(tw, s, idx);
-                        due_tasks[batch++] = n->task_id;
+                        due[batch].task_id = n->task_id;
+                        due[batch].sel     = n->select_set;
+                        due[batch].branch  = n->select_branch;
+                        n->select_set      = NULL;
+                        batch++;
                         if (tw->active_count > 0) tw->active_count--;
                         tw_free_node_locked(tw, idx);
                         fired_here++;
@@ -737,8 +785,10 @@ int64_t baguio_timer_fire_due(uint64_t rt_handle, int64_t from_worker) {
         if (batch == 0) break;
 
         for (int64_t i = 0; i < batch; i++) {
-            if (due_tasks[i] != 0) {
-                baguio_task_wake(rt_handle, from_worker, due_tasks[i], BAGUIO_WAKE_TIMEOUT);
+            if (due[i].sel) {
+                bg_select_notify_and_unref(due[i].sel, due[i].branch, from_worker, BAGUIO_WAKE_TIMEOUT);
+            } else if (due[i].task_id != 0) {
+                baguio_task_wake(rt_handle, from_worker, due[i].task_id, BAGUIO_WAKE_TIMEOUT);
             }
         }
         bg_rt_record_timers_fired(rt, batch);

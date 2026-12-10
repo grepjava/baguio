@@ -1776,6 +1776,33 @@ int64_t baguio_join_register_coro_waker(uint64_t rt_handle, uint64_t target_task
     return BAGUIO_CORO_WAIT_PARKED;
 }
 
+int64_t bg_join_register_select(uint64_t rt_handle, uint64_t target_task_id,
+                                struct bg_select_set *sel, int64_t branch) {
+    bg_runtime_t *rt = bg_rt_from_handle(rt_handle);
+    bg_task_t *t = bg_rt_get_task(rt, target_task_id);
+    if (!t) {
+        return bg_select_try_claim(sel, branch, BAGUIO_WAKE_CANCELLED) ? 1 : -1;
+    }
+    uint32_t expected_gen = tid_gen(target_task_id);
+
+    bg_mutex_lock(&t->join_mu);
+    uint64_t gr = atomic_load_explicit(&t->gen_refs, memory_order_acquire);
+    if (gr_gen(gr) != expected_gen || gr_refs(gr) == 0) {
+        bg_mutex_unlock(&t->join_mu);
+        return bg_select_try_claim(sel, branch, BAGUIO_WAKE_CANCELLED) ? 1 : -1;
+    }
+    uint32_t st = atomic_load_explicit(&t->state, memory_order_acquire);
+    if (st & TASK_STATE_HOOKS_DONE) {
+        int64_t r = (st & TASK_STATE_COMPLETE) ? BAGUIO_WAKE_READY : BAGUIO_WAKE_CANCELLED;
+        bg_mutex_unlock(&t->join_mu);
+        return bg_select_try_claim(sel, branch, r) ? 1 : -1;
+    }
+    bg_select_ref(sel);
+    bg_waker_list_push_select(&t->join_wakers, sel, branch, 0);
+    bg_mutex_unlock(&t->join_mu);
+    return 0;
+}
+
 void baguio_task_release(uint64_t rt_handle, uint64_t task_id) {
     bg_runtime_t *rt = bg_rt_from_handle(rt_handle);
     bg_task_t *t = bg_rt_get_task(rt, task_id);

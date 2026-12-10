@@ -1,6 +1,6 @@
 /* baguio_internal.h — Shared internal C11 structures and helpers across
  * baguio's C runtime modules (scheduler, sync, structured task lifecycle,
- * dedicated blocking thread pool, and O(1) hierarchical timing wheel).
+ * dedicated blocking thread pool, O(1) hierarchical timing wheel, and select).
  */
 
 #ifndef BAGUIO_INTERNAL_H
@@ -171,19 +171,36 @@ static inline void bg_buf_set(bg_buf_t *b, const uint8_t *data, int64_t len) {
 }
 
 /* ==========================================================================
- * Unified Waker List (supports both Runtime task_id and CoroRuntime slots)
+ * Multi-Branch Select Engine Hooks (implemented in src/baguio_select.c)
  * ========================================================================== */
 
-#define BG_WAKER_TASK 0
-#define BG_WAKER_CORO 1
+struct bg_select_set;
+
+void bg_select_ref(struct bg_select_set *sel);
+void bg_select_unref(struct bg_select_set *sel);
+bool bg_select_is_claimed(struct bg_select_set *sel);
+bool bg_select_try_claim(struct bg_select_set *sel, int64_t branch, int64_t reason);
+void bg_select_deliver_and_unref(struct bg_select_set *sel, int64_t from_worker);
+void bg_select_notify_and_unref(struct bg_select_set *sel, int64_t branch,
+                                int64_t from_worker, int64_t reason);
+
+/* ==========================================================================
+ * Unified Waker List (supports Runtime task_id, CoroRuntime slots, and Select)
+ * ========================================================================== */
+
+#define BG_WAKER_TASK   0
+#define BG_WAKER_CORO   1
+#define BG_WAKER_SELECT 2
 
 typedef struct bg_waker_node {
-    uint8_t  kind;
-    uint64_t task_id;
-    uint64_t coro_coord;
-    int64_t  coro_worker;
-    int64_t  coro_slot;
-    int64_t  extra; /* e.g., permits for semaphore */
+    uint8_t               kind;
+    uint64_t              task_id;
+    uint64_t              coro_coord;
+    int64_t               coro_worker;
+    int64_t               coro_slot;
+    struct bg_select_set *select_set;
+    int64_t               select_branch;
+    int64_t               extra; /* e.g., permits for semaphore, 0=read/1=write for rwlock */
     struct bg_waker_node *next;
 } bg_waker_node_t;
 
@@ -206,13 +223,15 @@ static inline void bg_waker_list_push_node(bg_waker_list_t *l, bg_waker_node_t *
 static inline void bg_waker_list_push_task(bg_waker_list_t *l, uint64_t task_id, int64_t extra) {
     bg_waker_node_t *n = (bg_waker_node_t *)malloc(sizeof(bg_waker_node_t));
     if (!n) abort();
-    n->kind        = BG_WAKER_TASK;
-    n->task_id     = task_id;
-    n->coro_coord  = 0;
-    n->coro_worker = -1;
-    n->coro_slot   = -1;
-    n->extra       = extra;
-    n->next        = NULL;
+    n->kind          = BG_WAKER_TASK;
+    n->task_id       = task_id;
+    n->coro_coord    = 0;
+    n->coro_worker   = -1;
+    n->coro_slot     = -1;
+    n->select_set    = NULL;
+    n->select_branch = -1;
+    n->extra         = extra;
+    n->next          = NULL;
     bg_waker_list_push_node(l, n);
 }
 
@@ -220,13 +239,32 @@ static inline void bg_waker_list_push_coro(bg_waker_list_t *l, uint64_t coro_coo
                                            int64_t coro_worker, int64_t coro_slot, int64_t extra) {
     bg_waker_node_t *n = (bg_waker_node_t *)malloc(sizeof(bg_waker_node_t));
     if (!n) abort();
-    n->kind        = BG_WAKER_CORO;
-    n->task_id     = 0;
-    n->coro_coord  = coro_coord;
-    n->coro_worker = coro_worker;
-    n->coro_slot   = coro_slot;
-    n->extra       = extra;
-    n->next        = NULL;
+    n->kind          = BG_WAKER_CORO;
+    n->task_id       = 0;
+    n->coro_coord    = coro_coord;
+    n->coro_worker   = coro_worker;
+    n->coro_slot     = coro_slot;
+    n->select_set    = NULL;
+    n->select_branch = -1;
+    n->extra         = extra;
+    n->next          = NULL;
+    bg_waker_list_push_node(l, n);
+}
+
+/* Takes ownership of one reference to `sel` (caller calls bg_select_ref first). */
+static inline void bg_waker_list_push_select(bg_waker_list_t *l, struct bg_select_set *sel,
+                                             int64_t branch, int64_t extra) {
+    bg_waker_node_t *n = (bg_waker_node_t *)malloc(sizeof(bg_waker_node_t));
+    if (!n) abort();
+    n->kind          = BG_WAKER_SELECT;
+    n->task_id       = 0;
+    n->coro_coord    = 0;
+    n->coro_worker   = -1;
+    n->coro_slot     = -1;
+    n->select_set    = sel;
+    n->select_branch = branch;
+    n->extra         = extra;
+    n->next          = NULL;
     bg_waker_list_push_node(l, n);
 }
 
@@ -247,16 +285,41 @@ static inline bool bg_waker_list_pop_copy(bg_waker_list_t *l, bg_waker_node_t *o
     return true;
 }
 
+/* Pop the next LIVE waker from `l`, atomically claiming BG_WAKER_SELECT nodes
+ * via lock-free CAS so already-won select waiters are skipped cleanly without
+ * causing lost wakeups or broken lock handoffs.
+ * Call bg_wake_node_claimed() after releasing the lock! */
+static inline bool bg_waker_list_pop_claimed(bg_waker_list_t *l, bg_waker_node_t *out, int64_t reason) {
+    bg_waker_node_t *n;
+    while ((n = bg_waker_list_pop_raw(l)) != NULL) {
+        if (n->kind == BG_WAKER_SELECT) {
+            if (!bg_select_try_claim(n->select_set, n->select_branch, reason)) {
+                bg_select_unref(n->select_set);
+                free(n);
+                continue;
+            }
+        }
+        if (out) *out = *n;
+        free(n);
+        return true;
+    }
+    return false;
+}
+
 static inline void bg_waker_list_clear(bg_waker_list_t *l) {
     bg_waker_node_t *n = l->head;
     while (n) {
         bg_waker_node_t *next = n->next;
+        if (n->kind == BG_WAKER_SELECT && n->select_set) {
+            bg_select_unref(n->select_set);
+        }
         free(n);
         n = next;
     }
     l->head = l->tail = NULL;
 }
 
+/* Wake a node whose BG_WAKER_SELECT has NOT been pre-claimed yet (broadcast wake lists). */
 static inline void bg_wake_node(uint64_t rt_handle, int64_t from_worker,
                                 const bg_waker_node_t *w, int64_t reason) {
     if (w->kind == BG_WAKER_TASK) {
@@ -267,6 +330,22 @@ static inline void bg_wake_node(uint64_t rt_handle, int64_t from_worker,
         if (w->coro_coord != 0) {
             baguio_coro_wake_slot(w->coro_coord, w->coro_worker, w->coro_slot, reason);
         }
+    } else if (w->kind == BG_WAKER_SELECT) {
+        if (w->select_set) {
+            bg_select_notify_and_unref(w->select_set, w->select_branch, from_worker, reason);
+        }
+    }
+}
+
+/* Wake a node returned by bg_waker_list_pop_claimed() (BG_WAKER_SELECT already claimed). */
+static inline void bg_wake_node_claimed(uint64_t rt_handle, int64_t from_worker,
+                                        const bg_waker_node_t *w, int64_t reason) {
+    if (w->kind == BG_WAKER_SELECT) {
+        if (w->select_set) {
+            bg_select_deliver_and_unref(w->select_set, from_worker);
+        }
+    } else {
+        bg_wake_node(rt_handle, from_worker, w, reason);
     }
 }
 
@@ -275,6 +354,14 @@ static inline void bg_wake_list(uint64_t rt_handle, int64_t from_worker,
     bg_waker_node_t w;
     while (bg_waker_list_pop_copy(l, &w)) {
         bg_wake_node(rt_handle, from_worker, &w, reason);
+    }
+}
+
+static inline void bg_wake_list_claimed(uint64_t rt_handle, int64_t from_worker,
+                                        bg_waker_list_t *l, int64_t reason) {
+    bg_waker_node_t w;
+    while (bg_waker_list_pop_copy(l, &w)) {
+        bg_wake_node_claimed(rt_handle, from_worker, &w, reason);
     }
 }
 
@@ -374,5 +461,22 @@ bool                   bg_timer_wheel_is_paused(struct bg_timer_wheel *tw);
 bool                   bg_timer_wheel_auto_advance(struct bg_timer_wheel *tw);
 int64_t                bg_timer_wheel_next_deadline_ns(struct bg_timer_wheel *tw);
 bool                   bg_timer_wheel_try_auto_advance(struct bg_timer_wheel *tw, int64_t target_ns);
+uint64_t               bg_timer_at_ns_select(uint64_t rt_handle, int64_t deadline_ns,
+                                             struct bg_select_set *sel, int64_t branch);
+
+/* Internal Select registration hooks (return BAGUIO_CORO_WAIT_PARKED if parked,
+ * or READY / CLOSED / CANCELLED if immediately satisfied). */
+int64_t bg_chan_register_recv_select(uint64_t ch_handle, struct bg_select_set *sel, int64_t branch);
+int64_t bg_chan_register_send_select(uint64_t ch_handle, struct bg_select_set *sel, int64_t branch);
+int64_t bg_unbounded_register_recv_select(uint64_t ch_handle, struct bg_select_set *sel, int64_t branch);
+int64_t bg_oneshot_register_select(uint64_t os_handle, struct bg_select_set *sel, int64_t branch);
+int64_t bg_notify_register_select(uint64_t n_handle, struct bg_select_set *sel, int64_t branch);
+int64_t bg_watch_register_select(uint64_t w_handle, uint64_t seen_version, struct bg_select_set *sel, int64_t branch);
+int64_t bg_broadcast_register_select(uint64_t bc_handle, uint64_t next_seq, struct bg_select_set *sel, int64_t branch);
+int64_t bg_mutex_register_select(uint64_t m_handle, struct bg_select_set *sel, int64_t branch);
+int64_t bg_rwlock_register_read_select(uint64_t rw_handle, struct bg_select_set *sel, int64_t branch);
+int64_t bg_rwlock_register_write_select(uint64_t rw_handle, struct bg_select_set *sel, int64_t branch);
+int64_t bg_cancel_token_register_select(uint64_t tok_handle, struct bg_select_set *sel, int64_t branch);
+int64_t bg_join_register_select(uint64_t rt_handle, uint64_t target_task_id, struct bg_select_set *sel, int64_t branch);
 
 #endif /* BAGUIO_INTERNAL_H */

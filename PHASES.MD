@@ -12,7 +12,7 @@ This document defines a phased engineering plan to bring **`baguio`** from its c
 | **Phase 1** | Slab recycling, lifecycle primitives, event-driven `CoroRuntime` wakers | **Complete** | 9/9 tests (`test_slab_recycle`: 10.1M tasks / 3 MB RSS; `test_lifecycle`; `test_coro_wakers`: 0 spurious polls, ~10 µs avg wakeup) |
 | **Phase 2** | Dedicated blocking thread pool (`spawn_blocking` / `block_in_place`) | **Complete** | 10/10 tests (`test_blocking_pool`: 200×50ms in 55 ms, 7–13 µs async latency, idle scale-down to 0, `block_in_place` offload, `shutdown_timeout` drain) |
 | **Phase 3** | $O(1)$ 6-level hierarchical timing wheel, `Interval`, `timeout`, mock clock | **Complete** | 11/11 tests (`test_timer_wheel`: 100k timers across 6 levels / 313 virtual days in 64–85 ms, 28M–45M ops/s insert+cancel, `Interval` Burst/Delay/Skip, ABA-free `CoroRuntime` timeouts) |
-| **Phase 4** | Extended sync (`Mutex`, `RwLock`, `Watch`, `Broadcast`, unbounded `Mpsc`) & `Select` / `JoinAll` | Planned | — |
+| **Phase 4** | Extended sync (`Mutex`, `RwLock`, `Watch`, `Broadcast`, unbounded `Mpsc`) & `Select` / `JoinAll` | **Complete** | 13/13 tests (`test_sync_extended`: 3,200 contended mutex ops + FIFO, 200 RwLock writes + writer non-starvation, Watch/Broadcast lag recovery, 5k unbounded burst, CoroRuntime; `test_select`: zero timer/lock leaks, biased 200/200 vs fair randomized, CoroRuntime `Wait.Select`, `join_all`/`try_join_all`) |
 | **Phase 5** | `epoll` / `kqueue` I/O reactor & networking (`Tcp`, `Udp`, `Unix`, buffered I/O) | Planned | — |
 | **Phase 6** | Async OS integrations (`fs`, `process`, `signal`) | Planned | — |
 | **Phase 7** | Cross-platform Windows/macOS parity, telemetry histograms, task dump, sanitizer/soak suite | Planned | — |
@@ -39,7 +39,7 @@ Phase 1 (Slab Recycling, Lifecycle & Event-Driven Coro Wakers)       [COMPLETE]
    ├──► Phase 2 (Blocking Thread Pool: spawn_blocking / block_in_place) [COMPLETE]
    │       └──► Phase 6 (Async OS: fs, process, signal)
    ├──► Phase 3 (O(1) Hierarchical Timing Wheel & Time Combinators)     [COMPLETE]
-   ├──► Phase 4 (Full Sync Suite + Select / Join Combinators)
+   ├──► Phase 4 (Full Sync Suite + Select / Join Combinators)           [COMPLETE]
    └──► Phase 5 (epoll / kqueue / IOCP I/O Reactor & Networking)
            └──► Phase 6 (Async OS: fs, process, signal)
                    └──► Phase 7 (Windows/macOS Parity, Telemetry, Task Dumps & Soak Suite)
@@ -133,30 +133,30 @@ Phase 1 (Slab Recycling, Lifecycle & Event-Driven Coro Wakers)       [COMPLETE]
 
 ---
 
-## Phase 4: Complete Sync Suite & Multi-Branch Combinators (`tokio::sync`, `select`, `join`)
+## Phase 4: Complete Sync Suite & Multi-Branch Combinators (`tokio::sync`, `select`, `join`) — Complete
 
 **Parity Target:** `Mutex`, `RwLock`, `watch`, `broadcast`, unbounded `mpsc`, plus `select` and `join` combinators.
 
-### 4.1 Additional Task-Aware Sync Primitives (`src/baguio_sync.c`, `sync.goose`)
-- **Async `Mutex`:** Fair FIFO waiter queue (`try_lock`, `lock_blocking`, `watch_lock`, `unlock` with ownership handoff so woken task doesn't starve under contention).
-- **Async `RwLock`:** Fair reader-writer lock (`try_read`, `try_write`, `watch_read`, `watch_write`, `read_unlock`, `write_unlock`) preventing writer starvation when readers stream continuously.
-- **`Watch` channel:** Single-value state broadcast with monotonic `version: u64`; receivers track `last_seen_version` and wake only when `current_version != last_seen_version` (zero message loss on slow readers).
-- **`Broadcast` channel:** Fixed-capacity ring buffer with per-receiver cursor `next_seq: u64`; returns `CH_LAGGED { skipped }` when a slow receiver falls behind by more than capacity.
-- **Unbounded `Mpsc` channel:** Segmented chunked linked queue (32 items/chunk) with zero-blocking `send` and async/blocking `recv`.
+### 4.1 Additional Task-Aware & Coroutine-Aware Sync Primitives (`src/baguio_sync.c`, `sync.goose`, `coro.goose`)
+- [x] **Async `Mutex`:** Fair FIFO waiter queue (`mutex_new`, `try_lock`, `lock_blocking`, `watch_lock`, `unlock`, `Wait.Mutex`) with direct ownership handoff so woken tasks/coroutines never starve under contention and stale select waiters are pruned without leaking lock ownership.
+- [x] **Async `RwLock`:** Fair FIFO reader-writer lock (`rwlock_new`, `try_read`, `try_write`, `read_blocking`, `write_blocking`, `watch_read`, `watch_write`, `read_unlock`, `write_unlock`, `Wait.RwRead`, `Wait.RwWrite`) preventing writer starvation when readers stream continuously while waking consecutive leading readers concurrently.
+- [x] **`Watch` channel:** Single-value state broadcast (`watch_new_raw`, `watch_new<T>`, `subscribe`, `send_raw`/`send<T>`, `borrow_raw`/`borrow<T>`, `has_changed`, `changed_blocking`, `watch_changed`, `Wait.Watch`) with monotonic `version: u64`; `WatchReceiver { handle, seen_version }` wakes only when `current_version != seen_version`.
+- [x] **`Broadcast` channel:** Fixed-capacity ring buffer (`broadcast_new`, `subscribe`, `send_raw`/`send<T>`, `try_recv_raw`/`try_recv<T>`, `recv_blocking_raw`/`recv_blocking<T>`, `watch_recv`, `Wait.Broadcast`) with per-receiver cursor `BroadcastReceiver { handle, next_seq }`; returns `CH_LAGGED` with exact skipped count and resyncs `next_seq` on slow receivers.
+- [x] **Unbounded `Mpsc` channel:** Segmented 32-item chunked linked queue with 1-chunk spare cache (`unbounded_channel_new`, `send_raw`/`send<T>`, `try_recv_raw`/`try_recv<T>`, `recv_blocking_raw`/`recv_blocking<T>`, `watch_recv`, `Wait.UnboundedRecv`) with zero-blocking `send` and async/blocking/coro `recv`.
 
-### 4.2 Multi-Branch `Select` & `Join` Combinators
-Because Goose does not have Rust procedural macros like `tokio::select!`, expose a clean, zero-overhead **first-class `Select` API**:
-- **C-side `bg_select_set_t`:** Register a task (or coroutine) on $K$ heterogeneous wait sources (channel recv/send, oneshot, notify, timer deadline, cancellation token, or Phase 5 I/O readiness) under a shared atomic `claimed` flag so **at most one branch wins** and wakes the task with the winning `branch_index`; losing wakers auto-deregister cleanly.
-- **Goose API:**
-  - `Runtime`: `SelectBuilder` -> `on_recv(ch)`, `on_send(ch)`, `on_oneshot(o)`, `on_notify(n)`, `on_timeout_ms(ms)`, `on_cancel(tok)` -> `watch_select(ctx)` (delivers winning branch index in `ctx.wake_reason`).
-  - `CoroRuntime`: `yield baguio::wait_select(branches)` -> resumes with `Event.Selected { branch, event }` with randomized branch polling order (matching Tokio's `biased` vs fair random `select!`).
-- **Structured `JoinAll`:** Helper over `JoinHandle[:]` / `JoinSet` collecting all results or failing fast (`try_join_all`).
+### 4.2 Multi-Branch `Select` & `JoinAll` Combinators (`src/baguio_select.c`, `select.goose`, `coro.goose`)
+- [x] **C-side `struct bg_select_set`:** Registers a task or coroutine across up to 16 heterogeneous wait sources (`Channel` recv/send, `UnboundedChannel` recv, `Oneshot`, `Notify`, `Watch`, `Broadcast`, `Mutex`, `RwLock` read/write, `CancellationToken`, `JoinHandle`, and Timing Wheel `SEL_TIMEOUT_AT`) under an atomic `claimed` flag + 2-party `deliver_gate` rendezvous + refcounting so **at most one branch wins**, losing timers auto-cancel, and stale wakers are skipped cleanly without losing wakeups or leaking locks.
+- [x] **Goose `SelectSpec` API (`select.goose`):**
+  - Fair Fisher-Yates randomized branch order by default (`select_new`) and optional deterministic priority (`select_biased`), with builders `on_recv`, `on_send`, `on_unbounded_recv`, `on_oneshot`, `on_notify`, `on_watch`, `on_broadcast`, `on_mutex`, `on_rw_read`, `on_rw_write`, `on_cancel`, `on_join`, `on_timeout_at`/`on_timeout_ns`/`on_timeout_ms`.
+  - `Runtime`: `watch_select(spec, ctx)` + `is_select_wake` / `select_branch` / `select_reason` decoding packed `WAKE_SELECT_FLAG` wake reasons.
+  - `CoroRuntime`: `yield baguio::wait_select(spec)` (`Wait.Select`) resuming with `Event.Selected { branch, reason }`, supporting both `Runtime` timing-wheel deadlines and local coroutine timers with atomic `baguio_select_cancel_handle` + `baguio_select_release_handle` cleanup.
+- [x] **Structured `JoinAll` / `TryJoinAll`:** `join_all_raw`, `try_join_all_raw`, `join_all<R>`, and `try_join_all<R>` collecting results in order or failing fast by cancelling and releasing remaining handles.
 
 ### Deliverables & Acceptance Criteria
-- **Files:** `src/baguio_sync.c`, updates to `include/baguio.h`, `sync.goose`, `coro.goose`; new `select.goose`.
-- **Tests:**
-  - `test_sync_extended.goose`: Contended `Mutex` fairness, `RwLock` concurrent readers + exclusive writers, `Watch` version updates, `Broadcast` fan-out + lag recovery, unbounded `Mpsc`.
-  - `test_select.goose`: Racing bounded channels against timeouts and `CancellationToken`, verifying zero waker leaks and fair randomized branch selection.
+- [x] **Files:** Added `src/baguio_select.c`, `select.goose`; updated `baguio.build`, `baguio.goose`, `include/baguio.h`, `src/baguio_internal.h`, `src/baguio.c`, `src/baguio_task.c`, `src/baguio_timer.c`, `src/baguio_sync.c`, `runtime.goose`, `sync.goose`, `coro.goose`.
+- [x] **Tests:**
+  - `test/test_sync_extended.goose`: Verified 3,200 contended multi-threaded `Mutex` increments (yielding inside critical sections) + strict FIFO order; 4 concurrent `RwLock` readers + writer non-starvation FIFO + 200 contended writes; `Watch` raw/typed versions, coalescing & close; `Broadcast` 3-way fan-out + exact `CH_LAGGED` skip count (`6`) & recovery; 5,000-item multi-chunk unbounded `Mpsc` burst (`sum=12502500`) + typed items; plus all 5 primitives on `CoroRuntime` (10/10 repeat runs).
+  - `test/test_select.goose`: Verified heterogeneous multi-branch `Select` on paused virtual clock with `timer_active_count == 0` after non-timeout wins; zero lock leaks when `Mutex`/`RwLock` branches lose to timeout and clean handoff when they win; `select_biased` (`200/200`) vs fair randomized (`94/200`) selection; `CoroRuntime` `Wait.Select` & `Event.Selected` with `close_ms=0`; and `join_all_raw` / `try_join_all_raw` / `join_all<T>` / `try_join_all<T>` (10/10 repeat runs).
 
 ---
 
@@ -263,7 +263,7 @@ Follow Tokio's exact **driver-lease** architecture so there is **no dedicated ba
 | `spawn_blocking` / `block_in_place` dynamic blocking pool | **Complete** | Phase 2 |
 | $O(1)$ 6-level hierarchical timer wheel, `Interval`, `timeout`, mock clock | **Complete** | Phase 3 |
 | `Oneshot`, bounded `Channel`, `Notify`, `Semaphore`, `Barrier` | **Complete** | Phase 0 |
-| `Mutex`, `RwLock`, `watch`, `broadcast`, unbounded `mpsc`, `select` / `join` | Planned | **Phase 4** |
+| `Mutex`, `RwLock`, `watch`, `broadcast`, unbounded `mpsc`, `select` / `join` | **Complete** | Phase 4 |
 | `epoll`/`kqueue`/IOCP I/O reactor, `Tcp`/`Udp`/`Unix`, `BufReader`/`BufWriter` | Planned | **Phase 5** |
 | `fs`, `process`, `signal` | Planned | **Phase 6** |
 | Windows backend, poll histograms, task dump, ASan/TSan soak suite | POSIX only | **Phase 7** |

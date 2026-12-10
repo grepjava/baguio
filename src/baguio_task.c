@@ -233,6 +233,26 @@ int64_t baguio_cancel_token_register_coro_waker(uint64_t tok_handle, uint64_t c_
     return BAGUIO_CORO_WAIT_PARKED;
 }
 
+int64_t bg_cancel_token_register_select(uint64_t tok_handle, struct bg_select_set *sel, int64_t branch) {
+    bg_cancel_token_t *tok = (bg_cancel_token_t *)(uintptr_t)tok_handle;
+    if (!tok) {
+        return bg_select_try_claim(sel, branch, BAGUIO_WAKE_CANCELLED) ? 1 : -1;
+    }
+    if (atomic_load_explicit(&tok->cancelled, memory_order_acquire)) {
+        return bg_select_try_claim(sel, branch, BAGUIO_WAKE_CANCELLED) ? 1 : -1;
+    }
+    bg_cancel_family_t *fam = tok->family;
+    bg_mutex_lock(&fam->mu);
+    if (atomic_load_explicit(&tok->cancelled, memory_order_acquire)) {
+        bg_mutex_unlock(&fam->mu);
+        return bg_select_try_claim(sel, branch, BAGUIO_WAKE_CANCELLED) ? 1 : -1;
+    }
+    bg_select_ref(sel);
+    bg_waker_list_push_select(&tok->wakers, sel, branch, 0);
+    bg_mutex_unlock(&fam->mu);
+    return 0;
+}
+
 /* ==========================================================================
  * 2. JoinSet (Dynamic Out-of-Order Task Completion Set)
  * ========================================================================== */

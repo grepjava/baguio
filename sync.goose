@@ -1,5 +1,7 @@
-// baguio/sync.goose — Task-aware synchronization primitives mirroring tokio::sync:
-// Oneshot, bounded Channel (MPMC/MPSC), Notify, Semaphore, and Barrier.
+// baguio/sync.goose — Task-aware & coroutine-aware synchronization primitives
+// mirroring tokio::sync: Oneshot, bounded Channel (MPMC/MPSC), Notify,
+// Semaphore, Barrier, Async Mutex, Async RwLock, Watch, Broadcast, and
+// unbounded MPSC Channel.
 namespace baguio;
 
 import std;
@@ -9,11 +11,18 @@ import .runtime;
 // Flat Handle Types (safe to copy across threads & into task structs)
 // ============================================================================
 
-struct Oneshot   { handle: u64 = 0 }
-struct Channel   { handle: u64 = 0 }
-struct Notify    { handle: u64 = 0 }
-struct Semaphore { handle: u64 = 0 }
-struct Barrier   { handle: u64 = 0 }
+struct Oneshot          { handle: u64 = 0 }
+struct Channel          { handle: u64 = 0 }
+struct Notify           { handle: u64 = 0 }
+struct Semaphore        { handle: u64 = 0 }
+struct Barrier          { handle: u64 = 0 }
+struct Mutex            { handle: u64 = 0 }
+struct RwLock           { handle: u64 = 0 }
+struct Watch            { handle: u64 = 0 }
+struct WatchReceiver    { handle: u64 = 0, seen_version: u64 = 0 }
+struct Broadcast        { handle: u64 = 0 }
+struct BroadcastReceiver { handle: u64 = 0, next_seq: u64 = 0 }
+struct UnboundedChannel { handle: u64 = 0 }
 
 // ============================================================================
 // Native FFI Bindings
@@ -74,6 +83,74 @@ extern fn baguio_barrier_create(rt_handle: u64, parties: i64) -> u64;
 extern fn baguio_barrier_destroy(b_handle: u64);
 extern fn baguio_barrier_wait_blocking(b_handle: u64) -> bool;
 extern fn baguio_barrier_arrive_async(b_handle: u64, from_worker: i64, task_id: u64) -> i64;
+
+// Async Mutex
+extern fn baguio_mutex_create(rt_handle: u64) -> u64;
+extern fn baguio_mutex_destroy(m_handle: u64);
+extern fn baguio_mutex_try_lock(m_handle: u64) -> bool;
+extern fn baguio_mutex_lock_blocking(m_handle: u64);
+extern fn baguio_mutex_unlock(m_handle: u64, from_worker: i64);
+extern fn baguio_mutex_register_waker(m_handle: u64, task_id: u64) -> bool;
+extern fn baguio_mutex_register_coro_waker(m_handle: u64, c_handle: u64, worker_id: i64, slot_id: i64) -> i64;
+
+// Async RwLock
+extern fn baguio_rwlock_create(rt_handle: u64) -> u64;
+extern fn baguio_rwlock_destroy(rw_handle: u64);
+extern fn baguio_rwlock_try_read(rw_handle: u64) -> bool;
+extern fn baguio_rwlock_try_write(rw_handle: u64) -> bool;
+extern fn baguio_rwlock_read_blocking(rw_handle: u64);
+extern fn baguio_rwlock_write_blocking(rw_handle: u64);
+extern fn baguio_rwlock_read_unlock(rw_handle: u64, from_worker: i64);
+extern fn baguio_rwlock_write_unlock(rw_handle: u64, from_worker: i64);
+extern fn baguio_rwlock_register_read_waker(rw_handle: u64, task_id: u64) -> bool;
+extern fn baguio_rwlock_register_write_waker(rw_handle: u64, task_id: u64) -> bool;
+extern fn baguio_rwlock_register_read_coro_waker(rw_handle: u64, c_handle: u64, worker_id: i64, slot_id: i64) -> i64;
+extern fn baguio_rwlock_register_write_coro_waker(rw_handle: u64, c_handle: u64, worker_id: i64, slot_id: i64) -> i64;
+
+// Watch channel
+extern fn baguio_watch_create_raw(rt_handle: u64, init_val: i64) -> u64;
+extern fn baguio_watch_create_bytes(rt_handle: u64, init_data: const u8[:]) -> u64;
+extern fn baguio_watch_destroy(w_handle: u64);
+extern fn baguio_watch_send_raw(w_handle: u64, from_worker: i64, val: i64) -> bool;
+extern fn baguio_watch_send_bytes(w_handle: u64, from_worker: i64, data: const u8[:]) -> bool;
+extern fn baguio_watch_close(w_handle: u64, from_worker: i64);
+extern fn baguio_watch_is_closed(w_handle: u64) -> bool;
+extern fn baguio_watch_version(w_handle: u64) -> u64;
+extern fn baguio_watch_borrow_raw(w_handle: u64, val_out: i64&, ver_out: u64&) -> bool;
+extern fn baguio_watch_borrow_bytes(w_handle: u64, out: u8[>..]&, ver_out: u64&) -> bool;
+extern fn baguio_watch_changed_blocking(w_handle: u64, seen_version: u64, new_ver_out: u64&) -> bool;
+extern fn baguio_watch_register_waker(w_handle: u64, seen_version: u64, task_id: u64) -> bool;
+extern fn baguio_watch_register_coro_waker(w_handle: u64, seen_version: u64, c_handle: u64, worker_id: i64, slot_id: i64) -> i64;
+
+// Broadcast channel
+extern fn baguio_broadcast_create(rt_handle: u64, capacity: i64) -> u64;
+extern fn baguio_broadcast_destroy(bc_handle: u64);
+extern fn baguio_broadcast_close(bc_handle: u64, from_worker: i64);
+extern fn baguio_broadcast_is_closed(bc_handle: u64) -> bool;
+extern fn baguio_broadcast_subscribe(bc_handle: u64) -> u64;
+extern fn baguio_broadcast_send_raw(bc_handle: u64, from_worker: i64, val: i64) -> i64;
+extern fn baguio_broadcast_send_bytes(bc_handle: u64, from_worker: i64, data: const u8[:]) -> i64;
+extern fn baguio_broadcast_try_recv_raw(bc_handle: u64, next_seq_inout: u64&, val_out: i64&, lagged_out: i64&) -> i64;
+extern fn baguio_broadcast_try_recv_bytes(bc_handle: u64, next_seq_inout: u64&, out: u8[>..]&, lagged_out: i64&) -> i64;
+extern fn baguio_broadcast_recv_blocking_raw(bc_handle: u64, next_seq_inout: u64&, val_out: i64&, lagged_out: i64&) -> i64;
+extern fn baguio_broadcast_recv_blocking_bytes(bc_handle: u64, next_seq_inout: u64&, out: u8[>..]&, lagged_out: i64&) -> i64;
+extern fn baguio_broadcast_register_waker(bc_handle: u64, next_seq: u64, task_id: u64) -> bool;
+extern fn baguio_broadcast_register_coro_waker(bc_handle: u64, next_seq: u64, c_handle: u64, worker_id: i64, slot_id: i64) -> i64;
+
+// Unbounded MPSC channel
+extern fn baguio_unbounded_create(rt_handle: u64) -> u64;
+extern fn baguio_unbounded_destroy(ch_handle: u64);
+extern fn baguio_unbounded_close(ch_handle: u64, from_worker: i64);
+extern fn baguio_unbounded_is_closed(ch_handle: u64) -> bool;
+extern fn baguio_unbounded_len(ch_handle: u64) -> i64;
+extern fn baguio_unbounded_send_raw(ch_handle: u64, from_worker: i64, val: i64) -> i64;
+extern fn baguio_unbounded_send_bytes(ch_handle: u64, from_worker: i64, data: const u8[:]) -> i64;
+extern fn baguio_unbounded_try_recv_raw(ch_handle: u64, val_out: i64&) -> i64;
+extern fn baguio_unbounded_try_recv_bytes(ch_handle: u64, out: u8[>..]&) -> i64;
+extern fn baguio_unbounded_recv_blocking_raw(ch_handle: u64, val_out: i64&) -> i64;
+extern fn baguio_unbounded_recv_blocking_bytes(ch_handle: u64, out: u8[>..]&) -> i64;
+extern fn baguio_unbounded_register_recv_waker(ch_handle: u64, task_id: u64) -> bool;
+extern fn baguio_unbounded_register_recv_coro_waker(ch_handle: u64, c_handle: u64, worker_id: i64, slot_id: i64) -> i64;
 
 // ============================================================================
 // Oneshot
@@ -274,4 +351,258 @@ fn wait_blocking(b: Barrier) -> bool { baguio_barrier_wait_blocking(b.handle) }
 // Async barrier arrival: returns 0 = waiting (park task), 1 = passed, 2 = passed as leader.
 fn arrive_async(b: Barrier, ctx: WorkerContext) -> i64 {
     return baguio_barrier_arrive_async(b.handle, ctx.worker_id, ctx.task_id);
+}
+
+// ============================================================================
+// Async Mutex (Fair FIFO with Ownership Handoff)
+// ============================================================================
+
+fn mutex_new(rt: Runtime) -> Mutex { Mutex { handle: baguio_mutex_create(rt.handle) } }
+fn mutex_new() -> Mutex { Mutex { handle: baguio_mutex_create(0) } }
+fn destroy(m: Mutex) { baguio_mutex_destroy(m.handle); }
+fn try_lock(m: Mutex) -> bool { baguio_mutex_try_lock(m.handle) }
+fn lock_blocking(m: Mutex) { baguio_mutex_lock_blocking(m.handle); }
+fn unlock(m: Mutex) { baguio_mutex_unlock(m.handle, -1); }
+fn unlock(m: Mutex, ctx: WorkerContext) { baguio_mutex_unlock(m.handle, ctx.worker_id); }
+
+// Returns true if task must park (and will own the lock upon wake);
+// returns false if lock was IMMEDIATELY acquired (no need to park!).
+fn watch_lock(m: Mutex, ctx: WorkerContext) -> bool {
+    return baguio_mutex_register_waker(m.handle, ctx.task_id);
+}
+
+// ============================================================================
+// Async RwLock (Fair FIFO Preventing Writer Starvation)
+// ============================================================================
+
+fn rwlock_new(rt: Runtime) -> RwLock { RwLock { handle: baguio_rwlock_create(rt.handle) } }
+fn rwlock_new() -> RwLock { RwLock { handle: baguio_rwlock_create(0) } }
+fn destroy(rw: RwLock) { baguio_rwlock_destroy(rw.handle); }
+fn try_read(rw: RwLock) -> bool { baguio_rwlock_try_read(rw.handle) }
+fn try_write(rw: RwLock) -> bool { baguio_rwlock_try_write(rw.handle) }
+fn read_blocking(rw: RwLock) { baguio_rwlock_read_blocking(rw.handle); }
+fn write_blocking(rw: RwLock) { baguio_rwlock_write_blocking(rw.handle); }
+fn read_unlock(rw: RwLock) { baguio_rwlock_read_unlock(rw.handle, -1); }
+fn read_unlock(rw: RwLock, ctx: WorkerContext) { baguio_rwlock_read_unlock(rw.handle, ctx.worker_id); }
+fn write_unlock(rw: RwLock) { baguio_rwlock_write_unlock(rw.handle, -1); }
+fn write_unlock(rw: RwLock, ctx: WorkerContext) { baguio_rwlock_write_unlock(rw.handle, ctx.worker_id); }
+
+// Returns true if parked (will own read/write lock upon wake);
+// returns false if immediately acquired!
+fn watch_read(rw: RwLock, ctx: WorkerContext) -> bool {
+    return baguio_rwlock_register_read_waker(rw.handle, ctx.task_id);
+}
+fn watch_write(rw: RwLock, ctx: WorkerContext) -> bool {
+    return baguio_rwlock_register_write_waker(rw.handle, ctx.task_id);
+}
+
+// ============================================================================
+// Watch Channel (Single-Value Monotonic Version Broadcast)
+// ============================================================================
+
+fn watch_new_raw(rt: Runtime, init_val: i64) -> Watch {
+    Watch { handle: baguio_watch_create_raw(rt.handle, init_val) }
+}
+fn watch_new_raw(init_val: i64) -> Watch {
+    Watch { handle: baguio_watch_create_raw(0, init_val) }
+}
+fn watch_new<T>(rt: Runtime, init_val: T) -> Watch {
+    let b = encode_value(init_val);
+    return Watch { handle: baguio_watch_create_bytes(rt.handle, b[..]) };
+}
+fn watch_new<T>(init_val: T) -> Watch {
+    let b = encode_value(init_val);
+    return Watch { handle: baguio_watch_create_bytes(0, b[..]) };
+}
+fn destroy(w: Watch) { baguio_watch_destroy(w.handle); }
+fn close(w: Watch) { baguio_watch_close(w.handle, -1); }
+fn close(w: Watch, ctx: WorkerContext) { baguio_watch_close(w.handle, ctx.worker_id); }
+fn is_closed(w: Watch) -> bool { baguio_watch_is_closed(w.handle) }
+fn watch_version(w: Watch) -> u64 { baguio_watch_version(w.handle) }
+
+fn subscribe(w: Watch) -> WatchReceiver {
+    return WatchReceiver { handle: w.handle, seen_version: baguio_watch_version(w.handle) };
+}
+
+fn send_raw(w: Watch, val: i64) -> bool { baguio_watch_send_raw(w.handle, -1, val) }
+fn send_raw(w: Watch, ctx: WorkerContext, val: i64) -> bool { baguio_watch_send_raw(w.handle, ctx.worker_id, val) }
+fn send<T>(w: Watch, val: T) -> bool {
+    let b = encode_value(val);
+    return baguio_watch_send_bytes(w.handle, -1, b[..]);
+}
+fn send<T>(w: Watch, ctx: WorkerContext, val: T) -> bool {
+    let b = encode_value(val);
+    return baguio_watch_send_bytes(w.handle, ctx.worker_id, b[..]);
+}
+
+fn borrow_raw(w: Watch) -> i64 {
+    var v: i64 = 0;
+    var ver: u64 = 0;
+    baguio_watch_borrow_raw(w.handle, v, ver);
+    return v;
+}
+
+fn borrow_raw(rx: WatchReceiver&) -> i64 {
+    var v: i64 = 0;
+    var ver: u64 = 0;
+    baguio_watch_borrow_raw(rx.handle, v, ver);
+    rx.seen_version = ver;
+    return v;
+}
+
+fn borrow<T>(rx: WatchReceiver&) -> T, bool {
+    var buf: u8[>..] = [];
+    var ver: u64 = 0;
+    if !baguio_watch_borrow_bytes(rx.handle, buf, ver) {
+        return default<T>(), false;
+    }
+    rx.seen_version = ver;
+    return decode_value<T>(buf[..]);
+}
+
+fn has_changed(rx: WatchReceiver) -> bool {
+    return baguio_watch_version(rx.handle) != rx.seen_version;
+}
+
+fn changed_blocking(rx: WatchReceiver&) -> bool {
+    var new_ver: u64 = rx.seen_version;
+    let ok = baguio_watch_changed_blocking(rx.handle, rx.seen_version, new_ver);
+    rx.seen_version = new_ver;
+    return ok;
+}
+
+fn watch_changed(rx: WatchReceiver, ctx: WorkerContext) -> bool {
+    return baguio_watch_register_waker(rx.handle, rx.seen_version, ctx.task_id);
+}
+
+// ============================================================================
+// Broadcast Channel (Fixed Ring + Per-Receiver Cursor + Lag Recovery)
+// ============================================================================
+
+fn broadcast_new(rt: Runtime, capacity: i64) -> Broadcast {
+    Broadcast { handle: baguio_broadcast_create(rt.handle, capacity) }
+}
+fn broadcast_new(capacity: i64) -> Broadcast {
+    Broadcast { handle: baguio_broadcast_create(0, capacity) }
+}
+fn destroy(bc: Broadcast) { baguio_broadcast_destroy(bc.handle); }
+fn close(bc: Broadcast) { baguio_broadcast_close(bc.handle, -1); }
+fn close(bc: Broadcast, ctx: WorkerContext) { baguio_broadcast_close(bc.handle, ctx.worker_id); }
+fn is_closed(bc: Broadcast) -> bool { baguio_broadcast_is_closed(bc.handle) }
+
+fn subscribe(bc: Broadcast) -> BroadcastReceiver {
+    return BroadcastReceiver { handle: bc.handle, next_seq: baguio_broadcast_subscribe(bc.handle) };
+}
+
+fn send_raw(bc: Broadcast, val: i64) -> i64 { baguio_broadcast_send_raw(bc.handle, -1, val) }
+fn send_raw(bc: Broadcast, ctx: WorkerContext, val: i64) -> i64 { baguio_broadcast_send_raw(bc.handle, ctx.worker_id, val) }
+fn send<T>(bc: Broadcast, val: T) -> i64 {
+    let b = encode_value(val);
+    return baguio_broadcast_send_bytes(bc.handle, -1, b[..]);
+}
+fn send<T>(bc: Broadcast, ctx: WorkerContext, val: T) -> i64 {
+    let b = encode_value(val);
+    return baguio_broadcast_send_bytes(bc.handle, ctx.worker_id, b[..]);
+}
+
+// Returns (value_or_skipped, status) where status is CH_OK, CH_EMPTY, CH_CLOSED, or CH_LAGGED.
+// When status == CH_LAGGED, the first return value is the number of skipped messages and
+// rx.next_seq has been resynchronized to the oldest available message.
+fn try_recv_raw(rx: BroadcastReceiver&) -> i64, i64 {
+    var v: i64 = 0;
+    var lagged: i64 = 0;
+    let st = baguio_broadcast_try_recv_raw(rx.handle, rx.next_seq, v, lagged);
+    if st == CH_LAGGED { return lagged, CH_LAGGED; }
+    return v, st;
+}
+
+fn recv_blocking_raw(rx: BroadcastReceiver&) -> i64, i64 {
+    var v: i64 = 0;
+    var lagged: i64 = 0;
+    let st = baguio_broadcast_recv_blocking_raw(rx.handle, rx.next_seq, v, lagged);
+    if st == CH_LAGGED { return lagged, CH_LAGGED; }
+    return v, st;
+}
+
+fn try_recv<T>(rx: BroadcastReceiver&) -> T, i64, i64 {
+    var buf: u8[>..] = [];
+    var lagged: i64 = 0;
+    let st = baguio_broadcast_try_recv_bytes(rx.handle, rx.next_seq, buf, lagged);
+    if st != CH_OK { return default<T>(), st, lagged; }
+    let v, ok = decode_value<T>(buf[..]);
+    if !ok { return default<T>(), CH_CLOSED, 0; }
+    return v, CH_OK, 0;
+}
+
+fn recv_blocking<T>(rx: BroadcastReceiver&) -> T, i64, i64 {
+    var buf: u8[>..] = [];
+    var lagged: i64 = 0;
+    let st = baguio_broadcast_recv_blocking_bytes(rx.handle, rx.next_seq, buf, lagged);
+    if st != CH_OK { return default<T>(), st, lagged; }
+    let v, ok = decode_value<T>(buf[..]);
+    if !ok { return default<T>(), CH_CLOSED, 0; }
+    return v, CH_OK, 0;
+}
+
+fn watch_recv(rx: BroadcastReceiver, ctx: WorkerContext) -> bool {
+    return baguio_broadcast_register_waker(rx.handle, rx.next_seq, ctx.task_id);
+}
+
+// ============================================================================
+// Unbounded MPSC Channel (32-item Segmented Chunk Queue)
+// ============================================================================
+
+fn unbounded_channel_new(rt: Runtime) -> UnboundedChannel {
+    UnboundedChannel { handle: baguio_unbounded_create(rt.handle) }
+}
+fn unbounded_channel_new() -> UnboundedChannel {
+    UnboundedChannel { handle: baguio_unbounded_create(0) }
+}
+fn destroy(ch: UnboundedChannel) { baguio_unbounded_destroy(ch.handle); }
+fn close(ch: UnboundedChannel) { baguio_unbounded_close(ch.handle, -1); }
+fn close(ch: UnboundedChannel, ctx: WorkerContext) { baguio_unbounded_close(ch.handle, ctx.worker_id); }
+fn is_closed(ch: UnboundedChannel) -> bool { baguio_unbounded_is_closed(ch.handle) }
+fn chan_len(ch: UnboundedChannel) -> i64 { baguio_unbounded_len(ch.handle) }
+
+fn send_raw(ch: UnboundedChannel, val: i64) -> i64 { baguio_unbounded_send_raw(ch.handle, -1, val) }
+fn send_raw(ch: UnboundedChannel, ctx: WorkerContext, val: i64) -> i64 { baguio_unbounded_send_raw(ch.handle, ctx.worker_id, val) }
+fn send<T>(ch: UnboundedChannel, val: T) -> i64 {
+    let b = encode_value(val);
+    return baguio_unbounded_send_bytes(ch.handle, -1, b[..]);
+}
+fn send<T>(ch: UnboundedChannel, ctx: WorkerContext, val: T) -> i64 {
+    let b = encode_value(val);
+    return baguio_unbounded_send_bytes(ch.handle, ctx.worker_id, b[..]);
+}
+
+fn try_recv_raw(ch: UnboundedChannel) -> i64, i64 {
+    var v: i64 = 0;
+    let st = baguio_unbounded_try_recv_raw(ch.handle, v);
+    return v, st;
+}
+
+fn recv_blocking_raw(ch: UnboundedChannel) -> i64, bool {
+    var v: i64 = 0;
+    let st = baguio_unbounded_recv_blocking_raw(ch.handle, v);
+    return v, st == CH_OK;
+}
+
+fn try_recv<T>(ch: UnboundedChannel) -> T, i64 {
+    var buf: u8[>..] = [];
+    let st = baguio_unbounded_try_recv_bytes(ch.handle, buf);
+    if st != CH_OK { return default<T>(), st; }
+    let v, ok = decode_value<T>(buf[..]);
+    if !ok { return default<T>(), CH_CLOSED; }
+    return v, CH_OK;
+}
+
+fn recv_blocking<T>(ch: UnboundedChannel) -> T, bool {
+    var buf: u8[>..] = [];
+    let st = baguio_unbounded_recv_blocking_bytes(ch.handle, buf);
+    if st != CH_OK { return default<T>(), false; }
+    return decode_value<T>(buf[..]);
+}
+
+fn watch_recv(ch: UnboundedChannel, ctx: WorkerContext) -> bool {
+    return baguio_unbounded_register_recv_waker(ch.handle, ctx.task_id);
 }
