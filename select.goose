@@ -7,6 +7,7 @@ import .runtime;
 import .time;
 import .sync;
 import .task;
+import .net;
 
 const SELECT_MAX_BRANCHES: i64 = 16;
 
@@ -23,6 +24,8 @@ const SEL_RW_WRITE: i64       = 10;
 const SEL_CANCEL: i64         = 11;
 const SEL_JOIN: i64           = 12;
 const SEL_TIMEOUT_AT: i64     = 13;
+const SEL_IO_READABLE: i64    = 14;
+const SEL_IO_WRITABLE: i64    = 15;
 
 // Packed 8-byte fields matching baguio_select_branch_t / baguio_select_spec_t
 struct SelectBranch {
@@ -131,6 +134,38 @@ fn on_cancel(s: SelectSpec&, tok: CancellationToken) -> i64 {
 
 fn on_join(s: SelectSpec&, h: JoinHandle) -> i64 {
     return select_push(s, SEL_JOIN, h.rt, h.task_id);
+}
+
+fn on_readable(s: SelectSpec&, r: IoReg) -> i64 {
+    return select_push(s, SEL_IO_READABLE, r.drv, r.id);
+}
+fn on_readable(s: SelectSpec&, l: TcpListener) -> i64 {
+    return select_push(s, SEL_IO_READABLE, l.drv, l.id);
+}
+fn on_readable(s: SelectSpec&, st: TcpStream) -> i64 {
+    return select_push(s, SEL_IO_READABLE, st.drv, st.id);
+}
+fn on_readable(s: SelectSpec&, u: UdpSocket) -> i64 {
+    return select_push(s, SEL_IO_READABLE, u.drv, u.id);
+}
+fn on_readable(s: SelectSpec&, l: UnixListener) -> i64 {
+    return select_push(s, SEL_IO_READABLE, l.drv, l.id);
+}
+fn on_readable(s: SelectSpec&, st: UnixStream) -> i64 {
+    return select_push(s, SEL_IO_READABLE, st.drv, st.id);
+}
+
+fn on_writable(s: SelectSpec&, r: IoReg) -> i64 {
+    return select_push(s, SEL_IO_WRITABLE, r.drv, r.id);
+}
+fn on_writable(s: SelectSpec&, st: TcpStream) -> i64 {
+    return select_push(s, SEL_IO_WRITABLE, st.drv, st.id);
+}
+fn on_writable(s: SelectSpec&, u: UdpSocket) -> i64 {
+    return select_push(s, SEL_IO_WRITABLE, u.drv, u.id);
+}
+fn on_writable(s: SelectSpec&, st: UnixStream) -> i64 {
+    return select_push(s, SEL_IO_WRITABLE, st.drv, st.id);
 }
 
 fn on_timeout_at(s: SelectSpec&, deadline_ns: i64) -> i64 {

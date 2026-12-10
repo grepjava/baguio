@@ -255,6 +255,10 @@ struct bg_runtime {
     /* Dedicated blocking thread pool */
     struct bg_blocking_pool *blocking;
 
+    /* Lazily-initialized edge-triggered I/O reactor (driver-lease worker parking) */
+    _Atomic(struct bg_io_driver *) io_driver;
+    int64_t                        io_driver_worker; /* worker_id holding lease, or -1 (under park_mu) */
+
     /* Metrics */
     _Atomic int64_t  tasks_spawned;
     _Atomic int64_t  tasks_completed;
@@ -515,7 +519,12 @@ static void rt_unpark_one(bg_runtime_t *rt, bool force) {
         w->parked   = false;
         w->notified = true;
         atomic_fetch_add_explicit(&rt->unpark_count, 1, memory_order_relaxed);
-        bg_cond_signal(&w->park_cv);
+        if (wid == rt->io_driver_worker) {
+            struct bg_io_driver *drv = atomic_load_explicit(&rt->io_driver, memory_order_acquire);
+            if (drv) bg_io_driver_wake(drv);
+        } else {
+            bg_cond_signal(&w->park_cv);
+        }
     }
     bg_mutex_unlock(&rt->park_mu);
 }
@@ -534,6 +543,10 @@ static void rt_unpark_all(bg_runtime_t *rt) {
     for (int64_t i = 0; i < rt->num_workers; i++) {
         rt->workers[i].notified = true;
         bg_cond_signal(&rt->workers[i].park_cv);
+    }
+    if (rt->io_driver_worker >= 0) {
+        struct bg_io_driver *drv = atomic_load_explicit(&rt->io_driver, memory_order_acquire);
+        if (drv) bg_io_driver_wake(drv);
     }
     bg_mutex_unlock(&rt->park_mu);
 }
@@ -820,6 +833,9 @@ static uint64_t rt_create_impl(const baguio_config_t *cfg, bool current_thread) 
     int64_t ka_ms   = (cfg && cfg->blocking_keep_alive_ms > 0) ? cfg->blocking_keep_alive_ms : 10000;
     rt->blocking    = bg_blocking_pool_create(rt, max_blk, ka_ms);
 
+    atomic_init(&rt->io_driver, NULL);
+    rt->io_driver_worker = -1;
+
     atomic_init(&rt->tasks_spawned, 0);
     atomic_init(&rt->tasks_completed, 0);
     atomic_init(&rt->tasks_cancelled, 0);
@@ -846,9 +862,37 @@ uint64_t baguio_rt_create_current_thread(const baguio_config_t *cfg) {
     return rt_create_impl(cfg, true);
 }
 
+uint64_t baguio_rt_io_driver(uint64_t rt_handle) {
+    bg_runtime_t *rt = bg_rt_from_handle(rt_handle);
+    if (!rt) return 0;
+    struct bg_io_driver *drv = atomic_load_explicit(&rt->io_driver, memory_order_acquire);
+    if (drv) return (uint64_t)(uintptr_t)drv;
+
+    bool created = false;
+    bg_mutex_lock(&rt->park_mu);
+    drv = atomic_load_explicit(&rt->io_driver, memory_order_relaxed);
+    if (!drv) {
+        drv = bg_io_driver_create(rt_handle);
+        atomic_store_explicit(&rt->io_driver, drv, memory_order_release);
+        created = true;
+    }
+    bg_mutex_unlock(&rt->park_mu);
+
+    if (created) {
+        /* Wake one parked worker (if any) so it acquires the I/O driver lease. */
+        rt_unpark_one(rt, true);
+    }
+    return (uint64_t)(uintptr_t)drv;
+}
+
 void baguio_rt_destroy(uint64_t rt_handle) {
     bg_runtime_t *rt = bg_rt_from_handle(rt_handle);
     if (!rt) return;
+
+    struct bg_io_driver *drv = atomic_exchange_explicit(&rt->io_driver, NULL, memory_order_acq_rel);
+    if (drv) {
+        bg_io_driver_destroy(drv);
+    }
 
     if (rt->blocking) {
         bg_blocking_pool_destroy(rt->blocking);
@@ -992,6 +1036,8 @@ void baguio_rt_metrics(uint64_t rt_handle, baguio_metrics_t *out) {
                              &out->blocking_threads_alive,
                              &out->blocking_threads_idle,
                              &out->blocking_queue_depth);
+    struct bg_io_driver *drv = atomic_load_explicit(&rt->io_driver, memory_order_acquire);
+    out->io_registrations = drv ? bg_io_driver_active_count(drv) : 0;
 }
 
 void baguio_rt_worker_metrics(uint64_t rt_handle, int64_t worker_id, baguio_worker_metrics_t *out) {
@@ -1153,9 +1199,14 @@ static bool rt_worker_next_impl(uint64_t rt_handle, int64_t worker_id,
         w->tick++;
         uint64_t task_id = 0;
 
-        /* 1. Periodically poll global injection queue + timers for fairness (Tokio: every 61 ticks). */
+        /* 1. Periodically poll global injection queue + timers + I/O for fairness (Tokio: every 61 ticks). */
         if ((w->tick % rt->global_queue_interval) == 0) {
             baguio_timer_fire_due(rt_handle, worker_id);
+            struct bg_io_driver *drv = atomic_load_explicit(&rt->io_driver, memory_order_acquire);
+            if (drv && bg_io_driver_try_acquire_lease(drv)) {
+                bg_io_driver_turn(drv, 0, worker_id);
+                bg_io_driver_release_lease(drv);
+            }
             task_id = rt_inject_pop(rt);
         }
 
@@ -1275,6 +1326,7 @@ static bool rt_worker_next_impl(uint64_t rt_handle, int64_t worker_id,
 
         if (!has_work) {
             bool is_paused = bg_timer_wheel_is_paused(rt->timers);
+            struct bg_io_driver *drv = atomic_load_explicit(&rt->io_driver, memory_order_acquire);
             if (is_paused &&
                 bg_timer_wheel_auto_advance(rt->timers) &&
                 next_dl > cur_now &&
@@ -1282,6 +1334,44 @@ static bool rt_worker_next_impl(uint64_t rt_handle, int64_t worker_id,
                 /* Deterministic Tokio-style auto-advance: all workers are parked
                  * with no runnable work, so jump mock clock directly to next_dl. */
                 bg_timer_wheel_try_auto_advance(rt->timers, next_dl);
+            } else if (!is_paused && drv && rt->io_driver_worker < 0 &&
+                       bg_io_driver_try_acquire_lease(drv)) {
+                /* Lock-step Tokio driver-lease parking: this idle worker drives
+                 * epoll_wait / kevent directly with zero extra I/O thread overhead. */
+                rt->io_driver_worker = worker_id;
+                atomic_fetch_add_explicit(&rt->park_count, 1, memory_order_relaxed);
+                atomic_fetch_add_explicit(&w->parks, 1, memory_order_relaxed);
+                int64_t timeout_ms = -1;
+                if (next_dl > 0) {
+                    int64_t wait_ns = next_dl - cur_now;
+                    if (wait_ns <= 0) {
+                        timeout_ms = 0;
+                    } else {
+                        timeout_ms = (wait_ns + 999999LL) / 1000000LL;
+                        if (timeout_ms < 1) timeout_ms = 1;
+                    }
+                }
+                bg_mutex_unlock(&rt->park_mu);
+                int64_t io_events = bg_io_driver_turn(drv, timeout_ms, worker_id);
+                bg_mutex_lock(&rt->park_mu);
+                rt->io_driver_worker = -1;
+                bg_io_driver_release_lease(drv);
+                /* If we woke work and another worker is still parked on condvar,
+                 * hand off the I/O driver lease to one parked worker immediately. */
+                if ((io_events > 0 || w->notified) && rt->parked_top > 1) {
+                    for (int64_t k = rt->parked_top - 1; k >= 0; k--) {
+                        int64_t other = rt->parked_stack[k];
+                        if (other != worker_id) {
+                            rt->parked_stack[k] = rt->parked_stack[--rt->parked_top];
+                            atomic_fetch_sub_explicit(&rt->parked_count, 1, memory_order_seq_cst);
+                            rt->workers[other].parked   = false;
+                            rt->workers[other].notified = true;
+                            atomic_fetch_add_explicit(&rt->unpark_count, 1, memory_order_relaxed);
+                            bg_cond_signal(&rt->workers[other].park_cv);
+                            break;
+                        }
+                    }
+                }
             } else {
                 atomic_fetch_add_explicit(&rt->park_count, 1, memory_order_relaxed);
                 atomic_fetch_add_explicit(&w->parks, 1, memory_order_relaxed);

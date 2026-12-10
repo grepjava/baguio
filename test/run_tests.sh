@@ -19,6 +19,8 @@ TESTS=(
     test_timer_wheel
     test_sync_extended
     test_select
+    test_tcp_echo
+    test_udp
 )
 
 BUILT_BINS=()

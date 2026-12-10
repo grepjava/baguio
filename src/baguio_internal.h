@@ -399,6 +399,7 @@ struct bg_join_set;
 struct bg_tracker;
 struct bg_blocking_pool;
 struct bg_timer_wheel;
+struct bg_io_driver;
 typedef struct bg_runtime bg_runtime_t;
 
 typedef struct bg_task {
@@ -478,5 +479,18 @@ int64_t bg_rwlock_register_read_select(uint64_t rw_handle, struct bg_select_set 
 int64_t bg_rwlock_register_write_select(uint64_t rw_handle, struct bg_select_set *sel, int64_t branch);
 int64_t bg_cancel_token_register_select(uint64_t tok_handle, struct bg_select_set *sel, int64_t branch);
 int64_t bg_join_register_select(uint64_t rt_handle, uint64_t target_task_id, struct bg_select_set *sel, int64_t branch);
+
+
+/* Edge-triggered I/O reactor (implemented in src/baguio_io.c) */
+struct bg_io_driver *bg_io_driver_create(uint64_t wake_rt_handle);
+void                 bg_io_driver_destroy(struct bg_io_driver *drv);
+bool                 bg_io_driver_try_acquire_lease(struct bg_io_driver *drv);
+void                 bg_io_driver_release_lease(struct bg_io_driver *drv);
+void                 bg_io_driver_wake(struct bg_io_driver *drv);
+int64_t              bg_io_driver_turn(struct bg_io_driver *drv, int64_t timeout_ms, int64_t from_worker);
+int64_t              bg_io_driver_active_count(struct bg_io_driver *drv);
+
+int64_t bg_io_register_readable_select(uint64_t drv_handle, uint64_t io_id, struct bg_select_set *sel, int64_t branch);
+int64_t bg_io_register_writable_select(uint64_t drv_handle, uint64_t io_id, struct bg_select_set *sel, int64_t branch);
 
 #endif /* BAGUIO_INTERNAL_H */

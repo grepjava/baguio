@@ -205,6 +205,12 @@ static int64_t select_watch_impl(const baguio_select_spec_t *spec,
             case BAGUIO_SEL_JOIN:
                 rc = bg_join_register_select(b->handle, b->extra, sel, idx);
                 break;
+            case BAGUIO_SEL_IO_READABLE:
+                rc = bg_io_register_readable_select(b->handle, b->extra, sel, idx);
+                break;
+            case BAGUIO_SEL_IO_WRITABLE:
+                rc = bg_io_register_writable_select(b->handle, b->extra, sel, idx);
+                break;
             case BAGUIO_SEL_TIMEOUT_AT: {
                 int64_t dl = (int64_t)b->extra;
                 if (dl <= cur_now) {

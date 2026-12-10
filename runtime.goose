@@ -73,6 +73,7 @@ struct Metrics {
     blocking_threads_alive: i64 = 0,
     blocking_threads_idle: i64  = 0,
     blocking_queue_depth: i64   = 0,
+    io_registrations: i64       = 0,
 }
 
 struct WorkerMetrics {

@@ -13,7 +13,7 @@ This document defines a phased engineering plan to bring **`baguio`** from its c
 | **Phase 2** | Dedicated blocking thread pool (`spawn_blocking` / `block_in_place`) | **Complete** | 10/10 tests (`test_blocking_pool`: 200×50ms in 55 ms, 7–13 µs async latency, idle scale-down to 0, `block_in_place` offload, `shutdown_timeout` drain) |
 | **Phase 3** | $O(1)$ 6-level hierarchical timing wheel, `Interval`, `timeout`, mock clock | **Complete** | 11/11 tests (`test_timer_wheel`: 100k timers across 6 levels / 313 virtual days in 64–85 ms, 28M–45M ops/s insert+cancel, `Interval` Burst/Delay/Skip, ABA-free `CoroRuntime` timeouts) |
 | **Phase 4** | Extended sync (`Mutex`, `RwLock`, `Watch`, `Broadcast`, unbounded `Mpsc`) & `Select` / `JoinAll` | **Complete** | 13/13 tests (`test_sync_extended`: 3,200 contended mutex ops + FIFO, 200 RwLock writes + writer non-starvation, Watch/Broadcast lag recovery, 5k unbounded burst, CoroRuntime; `test_select`: zero timer/lock leaks, biased 200/200 vs fair randomized, CoroRuntime `Wait.Select`, `join_all`/`try_join_all`) |
-| **Phase 5** | `epoll` / `kqueue` I/O reactor & networking (`Tcp`, `Udp`, `Unix`, buffered I/O) | Planned | — |
+| **Phase 5** | `epoll` / `kqueue` I/O reactor & networking (`Tcp`, `Udp`, `Unix`, buffered I/O) | **Complete** | 15/15 tests (`test_tcp_echo`: 500 concurrent TCP conns / 2.52 MB in 38–71 ms + 64 KB backpressure + BufReader/BufWriter + Select timeout + Unix sockets + 0 FD leaks; `test_udp`: Coro/Runtime UDP ping-pong + Select + 2/2 IPv4 multicast; `echo_server` ~86.7k msg/s & `http_server` ~85.9k req/s) |
 | **Phase 6** | Async OS integrations (`fs`, `process`, `signal`) | Planned | — |
 | **Phase 7** | Cross-platform Windows/macOS parity, telemetry histograms, task dump, sanitizer/soak suite | Planned | — |
 
@@ -40,7 +40,7 @@ Phase 1 (Slab Recycling, Lifecycle & Event-Driven Coro Wakers)       [COMPLETE]
    │       └──► Phase 6 (Async OS: fs, process, signal)
    ├──► Phase 3 (O(1) Hierarchical Timing Wheel & Time Combinators)     [COMPLETE]
    ├──► Phase 4 (Full Sync Suite + Select / Join Combinators)           [COMPLETE]
-   └──► Phase 5 (epoll / kqueue / IOCP I/O Reactor & Networking)
+   └──► Phase 5 (epoll / kqueue / IOCP I/O Reactor & Networking)        [COMPLETE]
            └──► Phase 6 (Async OS: fs, process, signal)
                    └──► Phase 7 (Windows/macOS Parity, Telemetry, Task Dumps & Soak Suite)
 ```
@@ -160,39 +160,39 @@ Phase 1 (Slab Recycling, Lifecycle & Event-Driven Coro Wakers)       [COMPLETE]
 
 ---
 
-## Phase 5: Async I/O Reactor & Networking (`tokio::net`, `tokio::io`)
+## Phase 5: Async I/O Reactor & Networking (`tokio::net`, `tokio::io`) — Complete
 
-**Parity Target:** `mio`-style edge-triggered I/O reactor integrated directly into worker parking, plus `TcpListener`, `TcpStream`, `UdpSocket`, and Unix sockets.
+**Parity Target:** `mio`-style edge-triggered I/O reactor integrated directly into worker parking, plus `TcpListener`, `TcpStream`, `UdpSocket`, Unix domain sockets, and buffered I/O.
 
-### 5.1 Lock-Step I/O Driver Integrated with Worker Parking (`src/baguio_io.c`)
-Follow Tokio's exact **driver-lease** architecture so there is **no dedicated background I/O thread**:
-- Platform backends:
-  - **Linux:** `epoll_create1(EPOLL_CLOEXEC)` + `EPOLLET | EPOLLIN | EPOLLOUT | EPOLLRDHUP`.
-  - **macOS / BSD:** `kqueue()` + `EVFILT_READ` / `EVFILT_WRITE` with `EV_CLEAR`.
-  - **Windows (Phase 7):** `WSAPoll` / IOCP via `wepoll`-style readiness shim.
-- **Driver Lease (`rt->io_driver_lock`):**
-  - When a worker is about to park in `baguio_worker_next`, it tries to acquire `io_driver_lock`.
-  - The worker that acquires it blocks in `epoll_wait` / `kevent` using the next timer wheel deadline as its timeout (woken early via an `eventfd` / self-pipe when external tasks are injected or shutdown starts).
-  - Non-driver workers park normally on `park_cv`.
-  - When I/O events arrive, the driver updates atomic readiness bitmasks on each `bg_io_reg_t`, wakes all registered reader/writer tasks/coroutines, releases `io_driver_lock`, and immediately begins polling work!
-- **Per-FD Registration (`bg_io_reg_t`):**
-  - Generation-tagged slab entry holding `fd`, atomic `readiness` bits (`READABLE | WRITABLE | READ_CLOSED | WRITE_CLOSED | ERROR`), and reader/writer waker lists.
-  - Edge-triggered readiness clearing: `try_read` / `try_write` clears `READABLE`/`WRITABLE` only upon `EAGAIN`/`EWOULDBLOCK`, avoiding redundant `epoll_ctl` syscalls.
+### 5.1 Lock-Step I/O Driver Integrated with Worker Parking (`src/baguio_io.c`, `src/baguio.c`, `src/baguio_sync.c`)
+Follows Tokio's exact **driver-lease** architecture with **no dedicated background I/O thread** and lazy initialization (zero overhead for non-I/O workloads):
+- [x] Platform backends:
+  - **Linux:** `epoll_create1(EPOLL_CLOEXEC)` + `EPOLLET | EPOLLIN | EPOLLOUT | EPOLLRDHUP` + level-triggered `eventfd` wake coalescing (drain-before-clear race-free protocol).
+  - **macOS / BSD:** `kqueue()` + `EVFILT_READ` / `EVFILT_WRITE` with `EV_CLEAR` + non-blocking self-pipe wake.
+  - **Windows (Phase 7):** Stubbed cleanly under `#ifdef _WIN32` for upcoming IOCP / `wepoll` parity.
+- [x] **Driver Lease on BOTH `Runtime` and `CoroRuntime`:**
+  - When a worker is about to park in `rt_worker_next_impl` (`src/baguio.c`) or `baguio_coro_park_until` (`src/baguio_sync.c`), it attempts to acquire `drv->lease_held`.
+  - The lease holder blocks in `epoll_wait` / `kevent` bounded by the next timer wheel / local coroutine timer deadline and wakes immediately via `bg_io_driver_wake` when external tasks, handoffs, sync wakers, or shutdowns arrive.
+  - Non-driver workers park normally on `park_cv` / `w->cv`, and lease handoff wakes an idle sibling whenever the driver worker returns with runnable I/O work.
+  - Periodic 0 ms non-blocking turn every 61 ticks in both `Runtime` and `CoroRuntime` ensures CPU-bound loops never starve sockets.
+- [x] **Generation-Tagged Per-FD Slab (`bg_io_reg_t`) & Race-Free Edge Tracking:**
+  - 1024-slot chunked slab (up to 262,144 open FDs) with `(gen:32 << 32) | idx:32` handles, unified `Task` / `CoroRuntime` / `Select` (`BAGUIO_SEL_IO_READABLE`, `BAGUIO_SEL_IO_WRITABLE`) waker lists, `MSG_NOSIGNAL`/`SO_NOSIGPIPE`, and `Metrics.io_registrations`.
+  - Atomic `[epoch:32 | readiness:32]` state machine: `try_read` / `try_write` / `try_accept` / `try_recv_from` / `try_send_to` clear readiness bits only when `EAGAIN`/`EWOULDBLOCK` occurs under the same epoch, preventing lost edge-triggered wakeups without extra `epoll_ctl` syscalls.
 
-### 5.2 Networking & Buffered I/O (`net.goose`, `io.goose`)
-- **`TcpListener`:** `tcp_bind(rt, addr, port)`, `try_accept`, `watch_accept`, `local_addr`, `close`.
-- **`TcpStream`:** `tcp_connect` (non-blocking connect + `SO_ERROR` check), `try_read`, `try_write`, `watch_readable`, `watch_writable`, `set_nodelay`, `shutdown_write`, `close`.
-- **`UdpSocket`:** `udp_bind`, `try_send_to`, `try_recv_from`, `watch_readable`, `watch_writable`.
-- **`UnixListener` / `UnixStream`:** POSIX domain sockets on Linux/macOS.
-- **`CoroRuntime` integration:** Add `Wait.IoReadable { io }` and `Wait.IoWritable { io }` so users write straight-line async socket handlers as Goose `coro fn`s (e.g. an async HTTP or Redis server running across all CPU cores!).
-- **Buffered I/O (`io.goose`):** `BufReader` (`read_line`, `read_exact`), `BufWriter` (`write_all`, `flush`), and `io_copy` (bidirectional stream copy).
+### 5.2 Networking & Buffered I/O (`net.goose`, `io.goose`, `select.goose`, `coro.goose`)
+- [x] **`TcpListener`:** `tcp_bind`, `try_accept`, `watch_accept`, `wait_accept`, `local_port`, `close` (overloaded for `Runtime`, `CoroRuntime`, `WorkerContext`, and `IoDriver`).
+- [x] **`TcpStream`:** `tcp_connect` (non-blocking connect + `tcp_finish_connect` `SO_ERROR` check), `try_read`, `try_write`, `watch_readable`, `watch_writable`, `set_nodelay`, `shutdown_write`, `local_port`, `peer_port`, `close`.
+- [x] **`UdpSocket`:** `udp_bind`, `local_port`, `try_send_to`, `try_recv_from`, `join_multicast_v4`, `watch_readable`, `watch_writable`, `close`.
+- [x] **`UnixListener` / `UnixStream`:** `unix_bind`, `try_accept`, `unix_connect`, `unix_finish_connect`, `try_read`, `try_write`, `shutdown_write`, `close`.
+- [x] **`CoroRuntime` & `Select` Integration:** `Wait.IoReadable { io }`, `Wait.IoWritable { io }`, `wait_readable` / `wait_writable` / `wait_accept`, and `Select` builders `on_readable` / `on_writable` for all socket types.
+- [x] **Coroutine-Safe Buffered I/O (`io.goose`):** Fixed-size C-backed `BufReader` (`buf_reader_try_read`, `buf_reader_try_read_line`, `buf_reader_try_read_exact`), `BufWriter` (`buf_writer_write`, `buf_writer_try_flush`), and `IoCopier` (`io_copier_step`, `io_copy_coro`) that persist across `yield` inside `coro fn` with zero frame bloat.
 
 ### Deliverables & Acceptance Criteria
-- **Files:** `src/baguio_io.c`, `net.goose`, `io.goose`, updates to `baguio.build`, `include/baguio.h`, `src/baguio.c`, `coro.goose`.
-- **Tests & Examples:**
-  - `test_tcp_echo.goose`: Multi-threaded TCP echo server handling 500 concurrent client connections with half-close, backpressure, and `timeout` cancellation.
-  - `test_udp.goose`: Async UDP ping-pong & multicast.
-  - `examples/echo_server.goose` & `examples/http_server.goose`: Multi-core `coro fn` TCP/HTTP server benchmark.
+- [x] **Files:** Added `src/baguio_io.c`, `net.goose`, `io.goose`; updated `baguio.build`, `baguio.goose`, `include/baguio.h`, `src/baguio_internal.h`, `src/baguio.c`, `src/baguio_sync.c`, `src/baguio_select.c`, `runtime.goose`, `select.goose`, `coro.goose`.
+- [x] **Tests & Examples:**
+  - `test/test_tcp_echo.goose`: Multi-threaded `CoroRuntime` TCP echo server handling **500 concurrent connections** (**2,515,712 bytes** including 32 × 64 KB backpressure payloads + `shutdown_write` half-close) in **38–71 ms** with `io_active_count == 0`; `BufReader` (`read_line` + `read_exact`) & `BufWriter` framed protocol; `Select` racing `on_readable(TcpStream)` vs timeout; `Runtime` 24-connection TCP echo, `Select` timeout, Unix domain socket (`UnixListener`/`UnixStream`), and `metrics.io_registrations == 0` (10/10 repeat runs).
+  - `test/test_udp.goose`: 100-packet `CoroRuntime` UDP ping-pong, 50-packet `Runtime` UDP ping-pong, `Select` racing `on_readable(UdpSocket)` vs timeout, and IPv4 loopback multicast (`join_multicast_v4`, 2/2 receivers) with `io_leaks == 0` (10/10 repeat runs).
+  - `examples/echo_server.goose` (64 concurrent clients × 50 round-trips = 3,200 messages in **36 ms**, **~86.7k msg/s**) and `examples/http_server.goose` (32 concurrent HTTP/1.1 keep-alive clients × 50 requests = 1,600 requests in **18 ms**, **~85.9k req/s**).
 
 ---
 

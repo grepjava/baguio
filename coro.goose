@@ -10,6 +10,7 @@ import .runtime;
 import .time;
 import .sync;
 import .task;
+import .net;
 import .select;
 
 // ============================================================================
@@ -41,6 +42,8 @@ enum Wait {
     Broadcast { rx: BroadcastReceiver },
     UnboundedRecv { ch: UnboundedChannel },
     Select { spec: SelectSpec },
+    IoReadable { io: IoReg },
+    IoWritable { io: IoReg },
 }
 
 enum Event {
@@ -85,6 +88,18 @@ fn wait_watch(rx: WatchReceiver) -> Wait { return Wait.Watch { rx: rx }; }
 fn wait_broadcast(rx: BroadcastReceiver) -> Wait { return Wait.Broadcast { rx: rx }; }
 fn wait_unbounded_recv(ch: UnboundedChannel) -> Wait { return Wait.UnboundedRecv { ch: ch }; }
 fn wait_select(spec: SelectSpec) -> Wait { return Wait.Select { spec: spec }; }
+fn wait_readable(io: IoReg) -> Wait { return Wait.IoReadable { io: io }; }
+fn wait_readable(l: TcpListener) -> Wait { return Wait.IoReadable { io: as_io(l) }; }
+fn wait_readable(s: TcpStream) -> Wait { return Wait.IoReadable { io: as_io(s) }; }
+fn wait_readable(u: UdpSocket) -> Wait { return Wait.IoReadable { io: as_io(u) }; }
+fn wait_readable(l: UnixListener) -> Wait { return Wait.IoReadable { io: as_io(l) }; }
+fn wait_readable(s: UnixStream) -> Wait { return Wait.IoReadable { io: as_io(s) }; }
+fn wait_accept(l: TcpListener) -> Wait { return Wait.IoReadable { io: as_io(l) }; }
+fn wait_accept(l: UnixListener) -> Wait { return Wait.IoReadable { io: as_io(l) }; }
+fn wait_writable(io: IoReg) -> Wait { return Wait.IoWritable { io: io }; }
+fn wait_writable(s: TcpStream) -> Wait { return Wait.IoWritable { io: as_io(s) }; }
+fn wait_writable(u: UdpSocket) -> Wait { return Wait.IoWritable { io: as_io(u) }; }
+fn wait_writable(s: UnixStream) -> Wait { return Wait.IoWritable { io: as_io(s) }; }
 
 fn wait_timeout_recv_at(ch: Channel, deadline_ns: i64) -> Wait {
     return Wait.TimeoutRecv { ch: ch, deadline_ns: deadline_ns };
@@ -321,6 +336,35 @@ fn coro_total_polls(rt: CoroRuntime) -> i64 { baguio_coro_total_polls(rt.handle)
 fn coro_total_parks(rt: CoroRuntime) -> i64 { baguio_coro_total_parks(rt.handle) }
 fn coro_total_wakes(rt: CoroRuntime) -> i64 { baguio_coro_total_wakes(rt.handle) }
 
+// CoroRuntime async networking & I/O driver overloads
+fn io_driver(rt: CoroRuntime) -> IoDriver {
+    return IoDriver { handle: baguio_coro_io_driver(rt.handle) };
+}
+fn io_active_count(rt: CoroRuntime) -> i64 {
+    return baguio_io_active_count(baguio_coro_io_driver(rt.handle));
+}
+fn tcp_bind(rt: CoroRuntime, addr: const u8[:], port: i64, backlog: i64) -> TcpListener {
+    return tcp_bind(io_driver(rt), addr, port, backlog);
+}
+fn tcp_bind(rt: CoroRuntime, addr: const u8[:], port: i64) -> TcpListener {
+    return tcp_bind(io_driver(rt), addr, port, 1024);
+}
+fn tcp_connect(rt: CoroRuntime, addr: const u8[:], port: i64) -> TcpStream, i64 {
+    return tcp_connect(io_driver(rt), addr, port);
+}
+fn udp_bind(rt: CoroRuntime, addr: const u8[:], port: i64) -> UdpSocket {
+    return udp_bind(io_driver(rt), addr, port);
+}
+fn unix_bind(rt: CoroRuntime, path: const u8[:], backlog: i64) -> UnixListener {
+    return unix_bind(io_driver(rt), path, backlog);
+}
+fn unix_bind(rt: CoroRuntime, path: const u8[:]) -> UnixListener {
+    return unix_bind(io_driver(rt), path, 1024);
+}
+fn unix_connect(rt: CoroRuntime, path: const u8[:]) -> UnixStream, i64 {
+    return unix_connect(io_driver(rt), path);
+}
+
 fn coro_start_workers<W>(rt: CoroRuntime) -> i64[>..] {
     var tids: i64[>..] = [];
     for i in rt.num_workers {
@@ -515,6 +559,8 @@ fn coro_worker_loop<T, F>(rt: CoroRuntime, worker_id: i64) {
         var cur_ev: Event = Event.Ready;
 
         if (tick % 61) == 0 {
+            // Periodic non-blocking I/O poll so CPU-bound coroutine bursts never starve sockets.
+            baguio_coro_io_poll(rt.handle, worker_id);
             let env, got = qpoll<CoroEnvelope<T>>();
             if got {
                 if env.coord == rt.handle {
@@ -887,6 +933,30 @@ fn coro_worker_loop<T, F>(rt: CoroRuntime, worker_id: i64) {
                         slot_waiting[cur_slot] = true;
                         let tok = coro_pack_token(cur_slot, ep);
                         let rc = baguio_unbounded_register_recv_coro_waker(ur.ch.handle, rt.handle, worker_id, tok);
+                        if rc == CORO_WAIT_PARKED {
+                            active_waiters++;
+                        } else {
+                            slot_waiting[cur_slot] = false;
+                            ready.push(CoroReadyItem { slot: cur_slot, ev: coro_event_from_wait_rc(rc) });
+                        }
+                    },
+                    IoReadable r => {
+                        let ep = coro_bump_epoch(slot_epoch, slot_waiting, slot_select, cur_slot);
+                        slot_waiting[cur_slot] = true;
+                        let tok = coro_pack_token(cur_slot, ep);
+                        let rc = baguio_io_register_readable_coro_waker(r.io.drv, r.io.id, rt.handle, worker_id, tok);
+                        if rc == CORO_WAIT_PARKED {
+                            active_waiters++;
+                        } else {
+                            slot_waiting[cur_slot] = false;
+                            ready.push(CoroReadyItem { slot: cur_slot, ev: coro_event_from_wait_rc(rc) });
+                        }
+                    },
+                    IoWritable w => {
+                        let ep = coro_bump_epoch(slot_epoch, slot_waiting, slot_select, cur_slot);
+                        slot_waiting[cur_slot] = true;
+                        let tok = coro_pack_token(cur_slot, ep);
+                        let rc = baguio_io_register_writable_coro_waker(w.io.drv, w.io.id, rt.handle, worker_id, tok);
                         if rc == CORO_WAIT_PARKED {
                             active_waiters++;
                         } else {

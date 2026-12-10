@@ -12,11 +12,15 @@ test/test_blocking_pool
 test/test_timer_wheel
 test/test_sync_extended
 test/test_select
+test/test_tcp_echo
+test/test_udp
 examples/quickstart
 examples/work_stealing_demo
 examples/coro_runtime
 examples/pipeline
 examples/benchmark
+examples/echo_server
+examples/http_server
 
 # Build artifacts
 *.o

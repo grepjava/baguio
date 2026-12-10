@@ -88,6 +88,7 @@ typedef struct {
     int64_t blocking_threads_alive;
     int64_t blocking_threads_idle;
     int64_t blocking_queue_depth;
+    int64_t io_registrations;
 } baguio_metrics_t;
 
 /* Per-worker observability metrics (all 8-byte fields, packed). */
@@ -141,6 +142,18 @@ typedef struct {
 #define BAGUIO_SEL_CANCEL         11
 #define BAGUIO_SEL_JOIN           12
 #define BAGUIO_SEL_TIMEOUT_AT     13
+#define BAGUIO_SEL_IO_READABLE    14
+#define BAGUIO_SEL_IO_WRITABLE    15
+
+/* Edge-triggered I/O readiness bitmask & non-blocking status codes */
+#define BAGUIO_IO_READABLE        (1LL << 0)
+#define BAGUIO_IO_WRITABLE        (1LL << 1)
+#define BAGUIO_IO_READ_CLOSED     (1LL << 2)
+#define BAGUIO_IO_WRITE_CLOSED    (1LL << 3)
+#define BAGUIO_IO_ERROR           (1LL << 4)
+
+#define BAGUIO_IO_WOULD_BLOCK     (-1LL)
+#define BAGUIO_IO_ERR             (-2LL)
 
 #pragma pack(push, 1)
 typedef struct {
@@ -480,6 +493,76 @@ int64_t  baguio_coro_total_steals(uint64_t c_handle);
 int64_t  baguio_coro_total_polls(uint64_t c_handle);
 int64_t  baguio_coro_total_parks(uint64_t c_handle);
 int64_t  baguio_coro_total_wakes(uint64_t c_handle);
+
+
+/* --------------------------------------------------------------------------
+ * Async I/O Reactor & Networking (src/baguio_io.c: epoll / kqueue)
+ * -------------------------------------------------------------------------- */
+uint64_t baguio_rt_io_driver(uint64_t rt_handle);
+uint64_t baguio_coro_io_driver(uint64_t c_handle);
+int64_t  baguio_coro_io_poll(uint64_t c_handle, int64_t worker_id);
+int64_t  baguio_io_active_count(uint64_t drv_handle);
+
+int64_t  baguio_io_readiness(uint64_t drv_handle, uint64_t io_id);
+bool     baguio_io_register_readable_waker(uint64_t drv_handle, uint64_t io_id, uint64_t task_id);
+bool     baguio_io_register_writable_waker(uint64_t drv_handle, uint64_t io_id, uint64_t task_id);
+int64_t  baguio_io_register_readable_coro_waker(uint64_t drv_handle, uint64_t io_id,
+                                                uint64_t c_handle, int64_t worker_id, int64_t slot_id);
+int64_t  baguio_io_register_writable_coro_waker(uint64_t drv_handle, uint64_t io_id,
+                                                uint64_t c_handle, int64_t worker_id, int64_t slot_id);
+int64_t  baguio_io_try_read(uint64_t drv_handle, uint64_t io_id, gs_rref out, int64_t max_bytes);
+int64_t  baguio_io_try_write(uint64_t drv_handle, uint64_t io_id, baguio_bytes_t data);
+bool     baguio_io_shutdown_write(uint64_t drv_handle, uint64_t io_id);
+void     baguio_io_close(uint64_t drv_handle, uint64_t io_id);
+
+/* TCP */
+uint64_t baguio_tcp_bind(uint64_t drv_handle, baguio_bytes_t addr, int64_t port, int64_t backlog);
+int64_t  baguio_tcp_local_port(uint64_t drv_handle, uint64_t io_id);
+int64_t  baguio_tcp_peer_port(uint64_t drv_handle, uint64_t io_id);
+int64_t  baguio_tcp_try_accept(uint64_t drv_handle, uint64_t listener_id, uint64_t *stream_id_out);
+uint64_t baguio_tcp_connect(uint64_t drv_handle, baguio_bytes_t addr, int64_t port, int64_t *status_out);
+int64_t  baguio_tcp_finish_connect(uint64_t drv_handle, uint64_t io_id);
+bool     baguio_tcp_set_nodelay(uint64_t drv_handle, uint64_t io_id, bool enabled);
+
+/* UDP */
+uint64_t baguio_udp_bind(uint64_t drv_handle, baguio_bytes_t addr, int64_t port);
+int64_t  baguio_udp_local_port(uint64_t drv_handle, uint64_t io_id);
+int64_t  baguio_udp_try_send_to(uint64_t drv_handle, uint64_t io_id, baguio_bytes_t data,
+                                baguio_bytes_t addr, int64_t port);
+int64_t  baguio_udp_try_recv_from(uint64_t drv_handle, uint64_t io_id, gs_rref out, int64_t max_bytes,
+                                  gs_rref peer_addr_out, int64_t *peer_port_out);
+bool     baguio_udp_join_multicast_v4(uint64_t drv_handle, uint64_t io_id,
+                                      baguio_bytes_t multiaddr, baguio_bytes_t iface);
+
+/* Unix domain sockets */
+uint64_t baguio_unix_bind(uint64_t drv_handle, baguio_bytes_t path, int64_t backlog);
+int64_t  baguio_unix_try_accept(uint64_t drv_handle, uint64_t listener_id, uint64_t *stream_id_out);
+uint64_t baguio_unix_connect(uint64_t drv_handle, baguio_bytes_t path, int64_t *status_out);
+
+/* Buffered I/O & Stream Copy (coroutine-safe fixed-size handles) */
+#define BAGUIO_IO_COPY_DONE       0
+#define BAGUIO_IO_COPY_WAIT_READ  1
+#define BAGUIO_IO_COPY_WAIT_WRITE 2
+
+uint64_t baguio_buf_reader_create(uint64_t drv_handle, uint64_t io_id, int64_t cap);
+void     baguio_buf_reader_destroy(uint64_t r_handle);
+int64_t  baguio_buf_reader_buffered(uint64_t r_handle);
+bool     baguio_buf_reader_is_eof(uint64_t r_handle);
+int64_t  baguio_buf_reader_try_read(uint64_t r_handle, gs_rref out, int64_t max_bytes);
+int64_t  baguio_buf_reader_try_read_line(uint64_t r_handle, gs_rref out);
+int64_t  baguio_buf_reader_try_read_exact(uint64_t r_handle, gs_rref out, int64_t n);
+
+uint64_t baguio_buf_writer_create(uint64_t drv_handle, uint64_t io_id, int64_t cap);
+void     baguio_buf_writer_destroy(uint64_t w_handle);
+int64_t  baguio_buf_writer_pending(uint64_t w_handle);
+int64_t  baguio_buf_writer_write(uint64_t w_handle, baguio_bytes_t data);
+int64_t  baguio_buf_writer_try_flush(uint64_t w_handle);
+
+uint64_t baguio_io_copier_create(uint64_t src_drv, uint64_t src_id,
+                                 uint64_t dst_drv, uint64_t dst_id, int64_t chunk_size);
+void     baguio_io_copier_destroy(uint64_t c_handle);
+int64_t  baguio_io_copier_step(uint64_t c_handle);
+int64_t  baguio_io_copier_total(uint64_t c_handle);
 
 #ifdef __cplusplus
 }

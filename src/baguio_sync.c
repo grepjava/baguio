@@ -2400,18 +2400,20 @@ typedef struct {
 } bg_coro_worker_t;
 
 typedef struct {
-    int64_t           num_workers;
-    bg_mutex_t        mu;
-    bg_cond_t         idle_cv;
-    bg_coro_worker_t *workers;
-    _Atomic int64_t   in_flight;
-    _Atomic int64_t   parked_workers;
-    _Atomic int64_t   handoff_pending;
-    _Atomic int64_t   total_steals;
-    _Atomic int64_t   total_polls;
-    _Atomic int64_t   total_parks;
-    _Atomic int64_t   total_wakes;
-    _Atomic bool      shutdown;
+    int64_t                        num_workers;
+    bg_mutex_t                     mu;
+    bg_cond_t                      idle_cv;
+    bg_coro_worker_t              *workers;
+    _Atomic(struct bg_io_driver *) io_driver;
+    int64_t                        io_driver_worker; /* protected by mu, -1 if none */
+    _Atomic int64_t                in_flight;
+    _Atomic int64_t                parked_workers;
+    _Atomic int64_t                handoff_pending;
+    _Atomic int64_t                total_steals;
+    _Atomic int64_t                total_polls;
+    _Atomic int64_t                total_parks;
+    _Atomic int64_t                total_wakes;
+    _Atomic bool                   shutdown;
 } bg_coro_coord_t;
 
 uint64_t baguio_coro_coord_create(int64_t num_workers) {
@@ -2442,12 +2444,50 @@ uint64_t baguio_coro_coord_create(int64_t num_workers) {
     atomic_init(&c->total_parks, 0);
     atomic_init(&c->total_wakes, 0);
     atomic_init(&c->shutdown, false);
+    atomic_init(&c->io_driver, NULL);
+    c->io_driver_worker = -1;
     return (uint64_t)(uintptr_t)c;
+}
+
+uint64_t baguio_coro_io_driver(uint64_t c_handle) {
+    bg_coro_coord_t *c = (bg_coro_coord_t *)(uintptr_t)c_handle;
+    if (!c) return 0;
+    struct bg_io_driver *drv = atomic_load_explicit(&c->io_driver, memory_order_acquire);
+    if (drv) return (uint64_t)(uintptr_t)drv;
+
+    bg_mutex_lock(&c->mu);
+    drv = atomic_load_explicit(&c->io_driver, memory_order_relaxed);
+    if (!drv) {
+        drv = bg_io_driver_create(0);
+        atomic_store_explicit(&c->io_driver, drv, memory_order_release);
+        for (int64_t i = 0; i < c->num_workers; i++) {
+            if (c->workers[i].parked) {
+                bg_cond_signal(&c->workers[i].cv);
+                break;
+            }
+        }
+    }
+    bg_mutex_unlock(&c->mu);
+    return (uint64_t)(uintptr_t)drv;
+}
+
+int64_t baguio_coro_io_poll(uint64_t c_handle, int64_t worker_id) {
+    bg_coro_coord_t *c = (bg_coro_coord_t *)(uintptr_t)c_handle;
+    if (!c) return 0;
+    struct bg_io_driver *drv = atomic_load_explicit(&c->io_driver, memory_order_acquire);
+    if (!drv || !bg_io_driver_try_acquire_lease(drv)) return 0;
+    int64_t n = bg_io_driver_turn(drv, 0, worker_id);
+    bg_io_driver_release_lease(drv);
+    return n;
 }
 
 void baguio_coro_coord_destroy(uint64_t c_handle) {
     bg_coro_coord_t *c = (bg_coro_coord_t *)(uintptr_t)c_handle;
     if (!c) return;
+    struct bg_io_driver *drv = atomic_exchange_explicit(&c->io_driver, NULL, memory_order_acq_rel);
+    if (drv) {
+        bg_io_driver_destroy(drv);
+    }
     for (int64_t i = 0; i < c->num_workers; i++) {
         bg_cond_destroy(&c->workers[i].cv);
         free(c->workers[i].woken_ring);
@@ -2474,6 +2514,10 @@ void baguio_coro_task_done(uint64_t c_handle) {
         if (atomic_load_explicit(&c->shutdown, memory_order_acquire)) {
             for (int64_t i = 0; i < c->num_workers; i++) {
                 bg_cond_signal(&c->workers[i].cv);
+            }
+            if (c->io_driver_worker >= 0) {
+                struct bg_io_driver *drv = atomic_load_explicit(&c->io_driver, memory_order_acquire);
+                if (drv) bg_io_driver_wake(drv);
             }
         }
         bg_mutex_unlock(&c->mu);
@@ -2512,7 +2556,12 @@ void baguio_coro_notify_handoff(uint64_t c_handle, int64_t count) {
     int64_t woken = 0;
     for (int64_t i = 0; i < c->num_workers && woken < count; i++) {
         if (c->workers[i].parked) {
-            bg_cond_signal(&c->workers[i].cv);
+            if (i == c->io_driver_worker) {
+                struct bg_io_driver *drv = atomic_load_explicit(&c->io_driver, memory_order_acquire);
+                if (drv) bg_io_driver_wake(drv);
+            } else {
+                bg_cond_signal(&c->workers[i].cv);
+            }
             woken++;
         }
     }
@@ -2552,7 +2601,12 @@ void baguio_coro_wake_slot(uint64_t c_handle, int64_t worker_id, int64_t slot_id
     w->woken_len++;
     atomic_fetch_add_explicit(&w->woken_count, 1, memory_order_release);
     atomic_fetch_add_explicit(&c->total_wakes, 1, memory_order_relaxed);
-    bg_cond_signal(&w->cv);
+    if (worker_id == c->io_driver_worker) {
+        struct bg_io_driver *drv = atomic_load_explicit(&c->io_driver, memory_order_acquire);
+        if (drv) bg_io_driver_wake(drv);
+    } else {
+        bg_cond_signal(&w->cv);
+    }
     bg_mutex_unlock(&c->mu);
 }
 
@@ -2603,7 +2657,35 @@ bool baguio_coro_park_until(uint64_t c_handle, int64_t worker_id, int64_t next_d
     w->parked = true;
     atomic_fetch_add_explicit(&c->parked_workers, 1, memory_order_seq_cst);
     atomic_fetch_add_explicit(&c->total_parks, 1, memory_order_relaxed);
-    if (next_deadline_ns > 0) {
+
+    struct bg_io_driver *drv = atomic_load_explicit(&c->io_driver, memory_order_acquire);
+    if (drv && c->io_driver_worker < 0 && bg_io_driver_try_acquire_lease(drv)) {
+        c->io_driver_worker = worker_id;
+        int64_t timeout_ms = -1;
+        if (next_deadline_ns > 0) {
+            int64_t diff = next_deadline_ns - baguio_clock_ns();
+            if (diff <= 0) {
+                timeout_ms = 0;
+            } else {
+                timeout_ms = (diff + 999999LL) / 1000000LL;
+                if (timeout_ms < 1) timeout_ms = 1;
+            }
+        }
+        bg_mutex_unlock(&c->mu);
+        int64_t io_events = bg_io_driver_turn(drv, timeout_ms, worker_id);
+        bg_mutex_lock(&c->mu);
+        c->io_driver_worker = -1;
+        bg_io_driver_release_lease(drv);
+        if (io_events > 0 || w->woken_len > 0 ||
+            atomic_load_explicit(&c->handoff_pending, memory_order_acquire) > 0) {
+            for (int64_t i = 0; i < c->num_workers; i++) {
+                if (i != worker_id && c->workers[i].parked) {
+                    bg_cond_signal(&c->workers[i].cv);
+                    break;
+                }
+            }
+        }
+    } else if (next_deadline_ns > 0) {
         bg_cond_timedwait_ns(&w->cv, &c->mu, next_deadline_ns);
     } else {
         /* True event-driven sleep: 0% CPU until sync waker, handoff, or shutdown fires. */
@@ -2625,6 +2707,10 @@ void baguio_coro_shutdown(uint64_t c_handle) {
     bg_mutex_lock(&c->mu);
     for (int64_t i = 0; i < c->num_workers; i++) {
         bg_cond_signal(&c->workers[i].cv);
+    }
+    if (c->io_driver_worker >= 0) {
+        struct bg_io_driver *drv = atomic_load_explicit(&c->io_driver, memory_order_acquire);
+        if (drv) bg_io_driver_wake(drv);
     }
     bg_cond_broadcast(&c->idle_cv);
     bg_mutex_unlock(&c->mu);
