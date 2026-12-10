@@ -1,0 +1,328 @@
+/* baguio.h — Tokio-inspired lock-free multi-threaded work-stealing scheduler
+ * engine for the Goose programming language.
+ *
+ * Architecture mirrors Tokio's multi-threaded scheduler:
+ *   - Per-worker 256-slot lock-free work-stealing ring buffer (2-phase atomic
+ *     head [steal|real] + tail), with batch overflow (128 tasks) to global queue.
+ *   - Per-worker LIFO slot for cache locality with starvation cap (31 polls).
+ *   - Global MPSC/MPMC injection queue checked every `global_queue_interval`
+ *     ticks (default 61) with adaptive batch popping.
+ *   - Idle / Searching / Parking coordinator with searching throttle
+ *     (<= num_workers / 2), cascade unparking, and randomized victim stealing.
+ *   - Integrated monotonic min-heap timer wheel driving timed worker parking.
+ *   - Generation-tagged task slab with 2-bit refcount (REF_SCHEDULER |
+ *     REF_JOIN_HANDLE) and per-worker / global freelists for unbounded uptime.
+ *   - Race-free bitflag task state machine (RUNNING | NOTIFIED | COMPLETE | CANCELLED)
+ *     with 128-byte small-buffer optimization for task state & results.
+ *   - Structured lifecycle primitives: shutdown_timeout, current-thread runtime,
+ *     CancellationToken, JoinSet, and TaskTracker.
+ *   - Task-aware & coroutine-aware sync primitives: Oneshot, bounded Channel,
+ *     Notify, Semaphore, Barrier.
+ *   - Event-driven coroutine work-stealing coordinator for Goose `coro fn` executors.
+ */
+
+#ifndef BAGUIO_H
+#define BAGUIO_H
+
+#include <stdint.h>
+#include <stdbool.h>
+#include "goose.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Goose `const u8[:]` slice layout across extern fn (spec §7.10). */
+typedef struct {
+    const uint8_t *data;
+    int64_t len;
+} baguio_bytes_t;
+
+/* Runtime configuration (all 8-byte fields, packed to match Goose struct). */
+#pragma pack(push, 1)
+typedef struct {
+    int64_t num_workers;            /* <= 0 means default (4) */
+    int64_t global_queue_interval;  /* ticks between global queue checks (default 61) */
+    int64_t max_lifo_polls;         /* max consecutive LIFO polls before flush (default 31) */
+    int64_t coop_budget;            /* default cooperative poll budget per turn (default 128) */
+} baguio_config_t;
+
+/* Popped task descriptor returned to a worker (all 8-byte fields, packed). */
+typedef struct {
+    uint64_t task_id;               /* 0 if shutdown / no task */
+    uint64_t tag;                   /* user task tag (for raw fast-path tasks) */
+    int64_t  arg0;                  /* raw argument 0 */
+    int64_t  arg1;                  /* raw argument 1 */
+    int64_t  budget;                /* cooperative budget for this poll */
+    int64_t  wake_reason;           /* 0=Ready, 1=Timeout, 2=Closed, 3=Cancelled */
+} baguio_popped_t;
+
+/* Runtime observability metrics (all 8-byte fields, packed). */
+typedef struct {
+    int64_t num_workers;
+    int64_t tasks_spawned;
+    int64_t tasks_completed;
+    int64_t tasks_cancelled;
+    int64_t tasks_in_flight;
+    int64_t local_pushes;
+    int64_t lifo_polls;
+    int64_t global_injections;
+    int64_t overflow_batches;
+    int64_t steal_attempts;
+    int64_t steal_successes;
+    int64_t tasks_stolen;
+    int64_t park_count;
+    int64_t unpark_count;
+    int64_t timers_fired;
+    int64_t tasks_recycled;
+    int64_t slab_slots_allocated;
+} baguio_metrics_t;
+
+/* Per-worker observability metrics (all 8-byte fields, packed). */
+typedef struct {
+    int64_t worker_id;
+    int64_t polls;
+    int64_t steals;
+    int64_t tasks_stolen;
+    int64_t local_depth;
+    int64_t parks;
+} baguio_worker_metrics_t;
+#pragma pack(pop)
+
+/* Poll outcome constants */
+#define BAGUIO_POLL_READY     0
+#define BAGUIO_POLL_PENDING   1
+#define BAGUIO_POLL_YIELD     2
+#define BAGUIO_POLL_CANCELLED 3
+
+/* Wake reason constants */
+#define BAGUIO_WAKE_READY     0
+#define BAGUIO_WAKE_TIMEOUT   1
+#define BAGUIO_WAKE_CLOSED    2
+#define BAGUIO_WAKE_CANCELLED 3
+
+/* Join status constants */
+#define BAGUIO_JOIN_PENDING   0
+#define BAGUIO_JOIN_COMPLETED 1
+#define BAGUIO_JOIN_CANCELLED 2
+
+/* Channel status constants */
+#define BAGUIO_CH_OK          0
+#define BAGUIO_CH_EMPTY       1
+#define BAGUIO_CH_FULL        2
+#define BAGUIO_CH_CLOSED      3
+
+/* Coroutine event-driven wait registration outcomes */
+#define BAGUIO_CORO_WAIT_PARKED    0
+#define BAGUIO_CORO_WAIT_READY     1
+#define BAGUIO_CORO_WAIT_CLOSED    2
+#define BAGUIO_CORO_WAIT_CANCELLED 3
+
+/* --------------------------------------------------------------------------
+ * Runtime lifecycle & diagnostics
+ * -------------------------------------------------------------------------- */
+uint64_t baguio_rt_create(const baguio_config_t *cfg);
+uint64_t baguio_rt_create_current_thread(const baguio_config_t *cfg);
+void     baguio_rt_destroy(uint64_t rt_handle);
+void     baguio_rt_shutdown(uint64_t rt_handle);
+void     baguio_rt_shutdown_now(uint64_t rt_handle);
+bool     baguio_rt_shutdown_timeout(uint64_t rt_handle, int64_t timeout_ns);
+void     baguio_rt_wait_idle(uint64_t rt_handle);
+bool     baguio_rt_is_shutdown(uint64_t rt_handle);
+int64_t  baguio_rt_num_workers(uint64_t rt_handle);
+void     baguio_rt_metrics(uint64_t rt_handle, baguio_metrics_t *out);
+void     baguio_rt_worker_metrics(uint64_t rt_handle, int64_t worker_id, baguio_worker_metrics_t *out);
+int64_t  baguio_process_rss_bytes(void);
+
+/* --------------------------------------------------------------------------
+ * Task spawning, polling, state updates, waking, joining, cancellation
+ * -------------------------------------------------------------------------- */
+uint64_t baguio_spawn_bytes(uint64_t rt_handle, int64_t from_worker, uint64_t tag, baguio_bytes_t payload);
+uint64_t baguio_spawn_raw(uint64_t rt_handle, int64_t from_worker, uint64_t tag, int64_t arg0, int64_t arg1);
+uint64_t baguio_spawn_bytes_detached(uint64_t rt_handle, int64_t from_worker, uint64_t tag, baguio_bytes_t payload);
+uint64_t baguio_spawn_raw_detached(uint64_t rt_handle, int64_t from_worker, uint64_t tag, int64_t arg0, int64_t arg1);
+
+/* Worker pulls next task (handles LIFO slot, global interval, local deque,
+ * work stealing, timer firing, and timed parking). Returns false on shutdown. */
+bool     baguio_worker_next(uint64_t rt_handle, int64_t worker_id, baguio_popped_t *out);
+
+/* Single-threaded / current-thread driver step: like baguio_worker_next,
+ * additionally returning false as soon as `watch_task_id` completes/cancels
+ * (or when `watch_task_id == 0` and `tasks_in_flight == 0`). */
+bool     baguio_worker_next_until(uint64_t rt_handle, int64_t worker_id, uint64_t watch_task_id, baguio_popped_t *out);
+
+/* Read a task's serialized byte payload into a Goose u8[>..] builder. */
+bool     baguio_task_read_payload(uint64_t rt_handle, uint64_t task_id, gs_rref out);
+
+/* Finish polling a task:
+ *   - complete_bytes / complete_raw: marks task complete with result and wakes joiners.
+ *   - suspend_bytes / suspend_raw: saves updated state and yields (if reschedule_now=true,
+ *     re-enqueues immediately; else stays idle until woken by timer/sync/wake). */
+void     baguio_task_complete_bytes(uint64_t rt_handle, int64_t worker_id, uint64_t task_id, baguio_bytes_t result);
+void     baguio_task_complete_raw(uint64_t rt_handle, int64_t worker_id, uint64_t task_id, int64_t result);
+void     baguio_task_suspend_bytes(uint64_t rt_handle, int64_t worker_id, uint64_t task_id, baguio_bytes_t state, bool reschedule_now);
+void     baguio_task_suspend_raw(uint64_t rt_handle, int64_t worker_id, uint64_t task_id, int64_t arg0, int64_t arg1, bool reschedule_now);
+void     baguio_task_finish_if_running(uint64_t rt_handle, int64_t worker_id, uint64_t task_id);
+
+/* Wake a suspended (or currently running) task without losing wakeups. */
+bool     baguio_task_wake(uint64_t rt_handle, int64_t from_worker, uint64_t task_id, int64_t reason);
+
+/* Cancel a task. */
+bool     baguio_task_cancel(uint64_t rt_handle, uint64_t task_id);
+
+/* Join / await task completion. */
+int64_t  baguio_join_status(uint64_t rt_handle, uint64_t task_id);
+int64_t  baguio_join_wait_raw(uint64_t rt_handle, uint64_t task_id, int64_t *status_out);
+int64_t  baguio_join_wait_bytes(uint64_t rt_handle, uint64_t task_id, gs_rref out);
+bool     baguio_join_try_bytes(uint64_t rt_handle, uint64_t task_id, gs_rref out, int64_t *status_out);
+bool     baguio_join_try_raw(uint64_t rt_handle, uint64_t task_id, int64_t *val_out, int64_t *status_out);
+bool     baguio_join_register_waker(uint64_t rt_handle, uint64_t target_task_id, uint64_t waiter_task_id);
+void     baguio_task_release(uint64_t rt_handle, uint64_t task_id);
+
+/* --------------------------------------------------------------------------
+ * Integrated monotonic clock & timer driver
+ * -------------------------------------------------------------------------- */
+int64_t  baguio_clock_ns(void);
+uint64_t baguio_timer_after_ns(uint64_t rt_handle, int64_t delay_ns, uint64_t task_id);
+uint64_t baguio_timer_at_ns(uint64_t rt_handle, int64_t deadline_ns, uint64_t task_id);
+bool     baguio_timer_cancel(uint64_t rt_handle, uint64_t timer_id);
+int64_t  baguio_timer_fire_due(uint64_t rt_handle, int64_t from_worker);
+
+/* --------------------------------------------------------------------------
+ * Structured Task Lifecycle Primitives: CancellationToken, JoinSet, TaskTracker
+ * -------------------------------------------------------------------------- */
+
+/* CancellationToken (hierarchical parent/child cancellation tree) */
+uint64_t baguio_cancel_token_create(uint64_t rt_handle);
+uint64_t baguio_cancel_token_child(uint64_t tok_handle);
+void     baguio_cancel_token_destroy(uint64_t tok_handle);
+void     baguio_cancel_token_cancel(uint64_t tok_handle, int64_t from_worker);
+bool     baguio_cancel_token_is_cancelled(uint64_t tok_handle);
+void     baguio_cancel_token_wait_blocking(uint64_t tok_handle);
+bool     baguio_cancel_token_register_waker(uint64_t tok_handle, uint64_t task_id);
+int64_t  baguio_cancel_token_register_coro_waker(uint64_t tok_handle, uint64_t c_handle, int64_t worker_id, int64_t slot_id);
+
+/* JoinSet (dynamic set of spawned tasks with out-of-order completion) */
+uint64_t baguio_join_set_create(uint64_t rt_handle);
+void     baguio_join_set_destroy(uint64_t js_handle);
+bool     baguio_join_set_attach(uint64_t js_handle, uint64_t task_id);
+int64_t  baguio_join_set_len(uint64_t js_handle);
+void     baguio_join_set_abort_all(uint64_t js_handle);
+void     baguio_join_set_detach_all(uint64_t js_handle);
+/* try_next_* returns: 1 = popped result, 0 = still pending, -1 = set is empty */
+int64_t  baguio_join_set_try_next_raw(uint64_t js_handle, uint64_t *task_id_out, int64_t *val_out, int64_t *status_out);
+bool     baguio_join_set_wait_next_raw(uint64_t js_handle, uint64_t *task_id_out, int64_t *val_out, int64_t *status_out);
+int64_t  baguio_join_set_try_next_bytes(uint64_t js_handle, uint64_t *task_id_out, gs_rref out, int64_t *status_out);
+bool     baguio_join_set_wait_next_bytes(uint64_t js_handle, uint64_t *task_id_out, gs_rref out, int64_t *status_out);
+bool     baguio_join_set_register_waker(uint64_t js_handle, uint64_t waiter_task_id);
+int64_t  baguio_join_set_register_coro_waker(uint64_t js_handle, uint64_t c_handle, int64_t worker_id, int64_t slot_id);
+
+/* TaskTracker (wait for all tracked tasks to finish after close) */
+uint64_t baguio_tracker_create(uint64_t rt_handle);
+void     baguio_tracker_destroy(uint64_t tr_handle);
+void     baguio_tracker_enter(uint64_t tr_handle);
+void     baguio_tracker_exit(uint64_t tr_handle, int64_t from_worker);
+bool     baguio_tracker_track_task(uint64_t tr_handle, uint64_t task_id);
+bool     baguio_tracker_close(uint64_t tr_handle, int64_t from_worker);
+bool     baguio_tracker_reopen(uint64_t tr_handle);
+bool     baguio_tracker_is_closed(uint64_t tr_handle);
+int64_t  baguio_tracker_len(uint64_t tr_handle);
+void     baguio_tracker_wait_blocking(uint64_t tr_handle);
+bool     baguio_tracker_register_waker(uint64_t tr_handle, uint64_t waiter_task_id);
+int64_t  baguio_tracker_register_coro_waker(uint64_t tr_handle, uint64_t c_handle, int64_t worker_id, int64_t slot_id);
+
+/* --------------------------------------------------------------------------
+ * Sync primitives: Oneshot, Bounded Channel, Notify, Semaphore, Barrier
+ * -------------------------------------------------------------------------- */
+
+/* Oneshot */
+uint64_t baguio_oneshot_create(uint64_t rt_handle);
+void     baguio_oneshot_destroy(uint64_t os_handle);
+bool     baguio_oneshot_send_raw(uint64_t os_handle, int64_t from_worker, int64_t val);
+bool     baguio_oneshot_send_bytes(uint64_t os_handle, int64_t from_worker, baguio_bytes_t data);
+void     baguio_oneshot_close(uint64_t os_handle, int64_t from_worker);
+int64_t  baguio_oneshot_try_recv_raw(uint64_t os_handle, int64_t *val_out);
+int64_t  baguio_oneshot_try_recv_bytes(uint64_t os_handle, gs_rref out);
+int64_t  baguio_oneshot_recv_blocking_raw(uint64_t os_handle, int64_t *val_out);
+int64_t  baguio_oneshot_recv_blocking_bytes(uint64_t os_handle, gs_rref out);
+bool     baguio_oneshot_register_waker(uint64_t os_handle, uint64_t task_id);
+int64_t  baguio_oneshot_register_coro_waker(uint64_t os_handle, uint64_t c_handle, int64_t worker_id, int64_t slot_id);
+
+/* Bounded Channel (MPMC / MPSC) */
+uint64_t baguio_chan_create(uint64_t rt_handle, int64_t capacity);
+void     baguio_chan_destroy(uint64_t ch_handle);
+void     baguio_chan_close(uint64_t ch_handle, int64_t from_worker);
+bool     baguio_chan_is_closed(uint64_t ch_handle);
+int64_t  baguio_chan_len(uint64_t ch_handle);
+int64_t  baguio_chan_capacity(uint64_t ch_handle);
+int64_t  baguio_chan_try_send_raw(uint64_t ch_handle, int64_t from_worker, int64_t val);
+int64_t  baguio_chan_try_recv_raw(uint64_t ch_handle, int64_t from_worker, int64_t *val_out);
+int64_t  baguio_chan_send_blocking_raw(uint64_t ch_handle, int64_t from_worker, int64_t val);
+int64_t  baguio_chan_recv_blocking_raw(uint64_t ch_handle, int64_t from_worker, int64_t *val_out);
+int64_t  baguio_chan_try_send_bytes(uint64_t ch_handle, int64_t from_worker, baguio_bytes_t data);
+int64_t  baguio_chan_try_recv_bytes(uint64_t ch_handle, int64_t from_worker, gs_rref out);
+int64_t  baguio_chan_send_blocking_bytes(uint64_t ch_handle, int64_t from_worker, baguio_bytes_t data);
+int64_t  baguio_chan_recv_blocking_bytes(uint64_t ch_handle, int64_t from_worker, gs_rref out);
+bool     baguio_chan_register_recv_waker(uint64_t ch_handle, uint64_t task_id);
+bool     baguio_chan_register_send_waker(uint64_t ch_handle, uint64_t task_id);
+int64_t  baguio_chan_register_recv_coro_waker(uint64_t ch_handle, uint64_t c_handle, int64_t worker_id, int64_t slot_id);
+int64_t  baguio_chan_register_send_coro_waker(uint64_t ch_handle, uint64_t c_handle, int64_t worker_id, int64_t slot_id);
+
+/* Notify */
+uint64_t baguio_notify_create(uint64_t rt_handle);
+void     baguio_notify_destroy(uint64_t n_handle);
+void     baguio_notify_one(uint64_t n_handle, int64_t from_worker);
+void     baguio_notify_waiters(uint64_t n_handle, int64_t from_worker);
+bool     baguio_notify_try_consume(uint64_t n_handle);
+bool     baguio_notify_has_permit(uint64_t n_handle);
+bool     baguio_notify_register_waker(uint64_t n_handle, uint64_t task_id);
+int64_t  baguio_notify_register_coro_waker(uint64_t n_handle, uint64_t c_handle, int64_t worker_id, int64_t slot_id);
+void     baguio_notify_wait_blocking(uint64_t n_handle);
+
+/* Semaphore */
+uint64_t baguio_sem_create(uint64_t rt_handle, int64_t initial_permits);
+void     baguio_sem_destroy(uint64_t s_handle);
+void     baguio_sem_close(uint64_t s_handle, int64_t from_worker);
+int64_t  baguio_sem_available(uint64_t s_handle);
+bool     baguio_sem_try_acquire(uint64_t s_handle, int64_t permits);
+bool     baguio_sem_acquire_blocking(uint64_t s_handle, int64_t permits);
+bool     baguio_sem_register_waker(uint64_t s_handle, uint64_t task_id, int64_t permits);
+int64_t  baguio_sem_register_coro_waker(uint64_t s_handle, uint64_t c_handle, int64_t worker_id, int64_t slot_id, int64_t permits);
+void     baguio_sem_release(uint64_t s_handle, int64_t from_worker, int64_t permits);
+
+/* Barrier */
+uint64_t baguio_barrier_create(uint64_t rt_handle, int64_t parties);
+void     baguio_barrier_destroy(uint64_t b_handle);
+bool     baguio_barrier_wait_blocking(uint64_t b_handle);
+int64_t  baguio_barrier_arrive_async(uint64_t b_handle, int64_t from_worker, uint64_t task_id);
+
+/* --------------------------------------------------------------------------
+ * Coroutine Work-Stealing Coordinator (used by baguio.coro)
+ * -------------------------------------------------------------------------- */
+uint64_t baguio_coro_coord_create(int64_t num_workers);
+void     baguio_coro_coord_destroy(uint64_t c_handle);
+void     baguio_coro_task_added(uint64_t c_handle, int64_t count);
+void     baguio_coro_task_done(uint64_t c_handle);
+void     baguio_coro_record_steal(uint64_t c_handle, int64_t worker_id, int64_t count);
+void     baguio_coro_record_poll(uint64_t c_handle, int64_t worker_id);
+bool     baguio_coro_should_offload(uint64_t c_handle, int64_t worker_id, int64_t local_ready);
+void     baguio_coro_notify_handoff(uint64_t c_handle, int64_t count);
+void     baguio_coro_handoff_taken(uint64_t c_handle, int64_t count);
+void     baguio_coro_wake_slot(uint64_t c_handle, int64_t worker_id, int64_t slot_id, int64_t reason);
+bool     baguio_coro_pop_woken(uint64_t c_handle, int64_t worker_id, int64_t *slot_out, int64_t *reason_out);
+/* Wait for handoff work, woken sync slot, nearest deadline, or shutdown. Returns false on shutdown. */
+bool     baguio_coro_park_until(uint64_t c_handle, int64_t worker_id, int64_t next_deadline_ns);
+void     baguio_coro_shutdown(uint64_t c_handle);
+void     baguio_coro_wait_idle(uint64_t c_handle);
+bool     baguio_coro_is_shutdown(uint64_t c_handle);
+int64_t  baguio_coro_in_flight(uint64_t c_handle);
+int64_t  baguio_coro_total_steals(uint64_t c_handle);
+int64_t  baguio_coro_total_polls(uint64_t c_handle);
+int64_t  baguio_coro_total_parks(uint64_t c_handle);
+int64_t  baguio_coro_total_wakes(uint64_t c_handle);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* BAGUIO_H */

@@ -1,0 +1,343 @@
+/* baguio_internal.h — Shared internal C11 structures and helpers across
+ * baguio's C runtime modules (scheduler, sync, structured task lifecycle).
+ */
+
+#ifndef BAGUIO_INTERNAL_H
+#define BAGUIO_INTERNAL_H
+
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "baguio.h"
+
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include <time.h>
+#include <errno.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
+#endif
+
+/* ==========================================================================
+ * Platform primitives (mutex, monotonic condvar, yield, clock)
+ * ========================================================================== */
+
+#ifdef _WIN32
+typedef SRWLOCK bg_mutex_t;
+typedef CONDITION_VARIABLE bg_cond_t;
+
+static inline void bg_mutex_init(bg_mutex_t *m) { InitializeSRWLock(m); }
+static inline void bg_mutex_destroy(bg_mutex_t *m) { (void)m; }
+static inline void bg_mutex_lock(bg_mutex_t *m) { AcquireSRWLockExclusive(m); }
+static inline void bg_mutex_unlock(bg_mutex_t *m) { ReleaseSRWLockExclusive(m); }
+
+static inline void bg_cond_init(bg_cond_t *c) { InitializeConditionVariable(c); }
+static inline void bg_cond_destroy(bg_cond_t *c) { (void)c; }
+static inline void bg_cond_signal(bg_cond_t *c) { WakeConditionVariable(c); }
+static inline void bg_cond_broadcast(bg_cond_t *c) { WakeAllConditionVariable(c); }
+static inline void bg_cond_wait(bg_cond_t *c, bg_mutex_t *m) {
+    SleepConditionVariableSRW(c, m, INFINITE, 0);
+}
+static inline void bg_cond_timedwait_ns(bg_cond_t *c, bg_mutex_t *m, int64_t deadline_ns) {
+    int64_t now = baguio_clock_ns();
+    int64_t diff = deadline_ns - now;
+    if (diff <= 0) return;
+    DWORD ms = (DWORD)((diff + 999999LL) / 1000000LL);
+    if (ms == 0) ms = 1;
+    SleepConditionVariableSRW(c, m, ms, 0);
+}
+static inline void bg_cpu_yield(void) { SwitchToThread(); }
+#else
+typedef pthread_mutex_t bg_mutex_t;
+typedef pthread_cond_t  bg_cond_t;
+
+static inline void bg_mutex_init(bg_mutex_t *m) { pthread_mutex_init(m, NULL); }
+static inline void bg_mutex_destroy(bg_mutex_t *m) { pthread_mutex_destroy(m); }
+static inline void bg_mutex_lock(bg_mutex_t *m) { pthread_mutex_lock(m); }
+static inline void bg_mutex_unlock(bg_mutex_t *m) { pthread_mutex_unlock(m); }
+
+static inline void bg_cond_init(bg_cond_t *c) {
+#if defined(__linux__)
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(c, &attr);
+    pthread_condattr_destroy(&attr);
+#else
+    pthread_cond_init(c, NULL);
+#endif
+}
+static inline void bg_cond_destroy(bg_cond_t *c) { pthread_cond_destroy(c); }
+static inline void bg_cond_signal(bg_cond_t *c) { pthread_cond_signal(c); }
+static inline void bg_cond_broadcast(bg_cond_t *c) { pthread_cond_broadcast(c); }
+static inline void bg_cond_wait(bg_cond_t *c, bg_mutex_t *m) { pthread_cond_wait(c, m); }
+
+static inline void bg_cond_timedwait_ns(bg_cond_t *c, bg_mutex_t *m, int64_t deadline_ns) {
+    int64_t now = baguio_clock_ns();
+    if (deadline_ns <= now) return;
+#if defined(__linux__)
+    struct timespec ts;
+    ts.tv_sec  = (time_t)(deadline_ns / 1000000000LL);
+    ts.tv_nsec = (long)(deadline_ns % 1000000000LL);
+    pthread_cond_timedwait(c, m, &ts);
+#else
+    struct timespec rt_now;
+    clock_gettime(CLOCK_REALTIME, &rt_now);
+    int64_t diff = deadline_ns - now;
+    int64_t total_ns = (int64_t)rt_now.tv_sec * 1000000000LL + (int64_t)rt_now.tv_nsec + diff;
+    struct timespec ts;
+    ts.tv_sec  = (time_t)(total_ns / 1000000000LL);
+    ts.tv_nsec = (long)(total_ns % 1000000000LL);
+    pthread_cond_timedwait(c, m, &ts);
+#endif
+}
+static inline void bg_cpu_yield(void) { sched_yield(); }
+#endif
+
+/* ==========================================================================
+ * Small-buffer byte storage (128-byte SBO)
+ * ========================================================================== */
+
+#define BG_SBO_CAP 128
+#define BG_BUF_RETAIN_MAX 4096
+
+typedef struct {
+    uint8_t *heap;
+    int64_t  len;
+    int64_t  cap;
+    uint8_t  inline_buf[BG_SBO_CAP];
+} bg_buf_t;
+
+static inline void bg_buf_init(bg_buf_t *b) {
+    b->heap = NULL;
+    b->len  = 0;
+    b->cap  = BG_SBO_CAP;
+}
+
+static inline void bg_buf_free(bg_buf_t *b) {
+    if (b->heap) {
+        free(b->heap);
+        b->heap = NULL;
+    }
+    b->len = 0;
+    b->cap = BG_SBO_CAP;
+}
+
+/* Reset buffer length for slab recycling while retaining small heap buffers. */
+static inline void bg_buf_reset_retain(bg_buf_t *b) {
+    if (b->heap && b->cap > BG_BUF_RETAIN_MAX) {
+        free(b->heap);
+        b->heap = NULL;
+        b->cap  = BG_SBO_CAP;
+    }
+    b->len = 0;
+}
+
+static inline const uint8_t *bg_buf_ptr(const bg_buf_t *b) {
+    return b->heap ? b->heap : b->inline_buf;
+}
+
+static inline void bg_buf_set(bg_buf_t *b, const uint8_t *data, int64_t len) {
+    if (len <= 0 || !data) {
+        b->len = 0;
+        return;
+    }
+    if (len <= BG_SBO_CAP && !b->heap) {
+        memcpy(b->inline_buf, data, (size_t)len);
+        b->len = len;
+        return;
+    }
+    if (len > b->cap) {
+        int64_t new_cap = b->cap > 0 ? b->cap : BG_SBO_CAP;
+        while (new_cap < len) new_cap *= 2;
+        uint8_t *p = (uint8_t *)realloc(b->heap, (size_t)new_cap);
+        if (!p) abort();
+        b->heap = p;
+        b->cap  = new_cap;
+    }
+    uint8_t *dst = b->heap ? b->heap : b->inline_buf;
+    memcpy(dst, data, (size_t)len);
+    b->len = len;
+}
+
+/* ==========================================================================
+ * Unified Waker List (supports both Runtime task_id and CoroRuntime slots)
+ * ========================================================================== */
+
+#define BG_WAKER_TASK 0
+#define BG_WAKER_CORO 1
+
+typedef struct bg_waker_node {
+    uint8_t  kind;
+    uint64_t task_id;
+    uint64_t coro_coord;
+    int64_t  coro_worker;
+    int64_t  coro_slot;
+    int64_t  extra; /* e.g., permits for semaphore */
+    struct bg_waker_node *next;
+} bg_waker_node_t;
+
+typedef struct {
+    bg_waker_node_t *head;
+    bg_waker_node_t *tail;
+} bg_waker_list_t;
+
+static inline void bg_waker_list_init(bg_waker_list_t *l) {
+    l->head = l->tail = NULL;
+}
+
+static inline void bg_waker_list_push_node(bg_waker_list_t *l, bg_waker_node_t *n) {
+    n->next = NULL;
+    if (l->tail) l->tail->next = n;
+    else l->head = n;
+    l->tail = n;
+}
+
+static inline void bg_waker_list_push_task(bg_waker_list_t *l, uint64_t task_id, int64_t extra) {
+    bg_waker_node_t *n = (bg_waker_node_t *)malloc(sizeof(bg_waker_node_t));
+    if (!n) abort();
+    n->kind        = BG_WAKER_TASK;
+    n->task_id     = task_id;
+    n->coro_coord  = 0;
+    n->coro_worker = -1;
+    n->coro_slot   = -1;
+    n->extra       = extra;
+    n->next        = NULL;
+    bg_waker_list_push_node(l, n);
+}
+
+static inline void bg_waker_list_push_coro(bg_waker_list_t *l, uint64_t coro_coord,
+                                           int64_t coro_worker, int64_t coro_slot, int64_t extra) {
+    bg_waker_node_t *n = (bg_waker_node_t *)malloc(sizeof(bg_waker_node_t));
+    if (!n) abort();
+    n->kind        = BG_WAKER_CORO;
+    n->task_id     = 0;
+    n->coro_coord  = coro_coord;
+    n->coro_worker = coro_worker;
+    n->coro_slot   = coro_slot;
+    n->extra       = extra;
+    n->next        = NULL;
+    bg_waker_list_push_node(l, n);
+}
+
+static inline bg_waker_node_t *bg_waker_list_pop_raw(bg_waker_list_t *l) {
+    bg_waker_node_t *n = l->head;
+    if (!n) return NULL;
+    l->head = n->next;
+    if (!l->head) l->tail = NULL;
+    n->next = NULL;
+    return n;
+}
+
+static inline bool bg_waker_list_pop_copy(bg_waker_list_t *l, bg_waker_node_t *out) {
+    bg_waker_node_t *n = bg_waker_list_pop_raw(l);
+    if (!n) return false;
+    if (out) *out = *n;
+    free(n);
+    return true;
+}
+
+static inline void bg_waker_list_clear(bg_waker_list_t *l) {
+    bg_waker_node_t *n = l->head;
+    while (n) {
+        bg_waker_node_t *next = n->next;
+        free(n);
+        n = next;
+    }
+    l->head = l->tail = NULL;
+}
+
+static inline void bg_wake_node(uint64_t rt_handle, int64_t from_worker,
+                                const bg_waker_node_t *w, int64_t reason) {
+    if (w->kind == BG_WAKER_TASK) {
+        if (rt_handle && w->task_id != 0) {
+            baguio_task_wake(rt_handle, from_worker, w->task_id, reason);
+        }
+    } else if (w->kind == BG_WAKER_CORO) {
+        if (w->coro_coord != 0) {
+            baguio_coro_wake_slot(w->coro_coord, w->coro_worker, w->coro_slot, reason);
+        }
+    }
+}
+
+static inline void bg_wake_list(uint64_t rt_handle, int64_t from_worker,
+                                bg_waker_list_t *l, int64_t reason) {
+    bg_waker_node_t w;
+    while (bg_waker_list_pop_copy(l, &w)) {
+        bg_wake_node(rt_handle, from_worker, &w, reason);
+    }
+}
+
+/* ==========================================================================
+ * Task Slab & Atomic State Machine (shared with baguio_task.c)
+ * ========================================================================== */
+
+#define TASK_STATE_RUNNING    (1u << 0)
+#define TASK_STATE_NOTIFIED   (1u << 1)
+#define TASK_STATE_COMPLETE   (1u << 2)
+#define TASK_STATE_CANCELLED  (1u << 3)
+#define TASK_STATE_HOOKS_DONE (1u << 4)
+
+#define TASK_REF_SCHEDULER   (1u << 0)
+#define TASK_REF_JOIN_HANDLE (1u << 1)
+
+#define TASK_CHUNK_BITS 10
+#define TASK_CHUNK_SIZE (1u << TASK_CHUNK_BITS)
+#define TASK_CHUNK_MASK (TASK_CHUNK_SIZE - 1u)
+#define TASK_MAX_CHUNKS 4096
+
+static inline uint64_t pack_gen_refs(uint32_t gen, uint32_t refs) {
+    return ((uint64_t)gen << 32) | (uint64_t)refs;
+}
+static inline uint32_t gr_gen(uint64_t gr)  { return (uint32_t)(gr >> 32); }
+static inline uint32_t gr_refs(uint64_t gr) { return (uint32_t)(gr & 0xFFFFFFFFu); }
+
+static inline uint64_t pack_task_id(uint32_t gen, uint32_t slot_idx) {
+    return ((uint64_t)gen << 32) | (uint64_t)slot_idx;
+}
+static inline uint32_t tid_gen(uint64_t id)  { return (uint32_t)(id >> 32); }
+static inline uint32_t tid_slot(uint64_t id) { return (uint32_t)(id & 0xFFFFFFFFu); }
+
+struct bg_join_set;
+struct bg_tracker;
+typedef struct bg_runtime bg_runtime_t;
+
+typedef struct bg_task {
+    _Atomic uint64_t    gen_refs;    /* upper 32: generation (>=1), lower 32: TASK_REF_* */
+    _Atomic uint32_t    state;
+    _Atomic int64_t     wake_reason;
+    uint32_t            slot_idx;
+    uint64_t            task_id;
+    uint64_t            tag;
+    int64_t             arg0;
+    int64_t             arg1;
+    int64_t             raw_result;
+    bg_buf_t            payload;
+    bg_buf_t            result;
+    /* Join / JoinSet / TaskTracker coordination (protected by join_mu) */
+    bg_mutex_t          join_mu;
+    bg_cond_t           join_cv;
+    bg_waker_list_t     join_wakers;
+    struct bg_join_set *join_set;
+    struct bg_tracker  *tracker;
+    bool                join_inited;
+} bg_task_t;
+
+/* Internal cross-TU functions */
+bg_runtime_t *bg_rt_from_handle(uint64_t rt_handle);
+bg_task_t    *bg_rt_get_task(bg_runtime_t *rt, uint64_t task_id);
+
+/* Lifecycle callbacks invoked by scheduler when a task completes/cancels */
+void bg_join_set_notify_done(struct bg_join_set *js, uint64_t task_id, int64_t from_worker);
+void bg_tracker_notify_done(struct bg_tracker *tr, int64_t from_worker);
+
+#endif /* BAGUIO_INTERNAL_H */

@@ -1,0 +1,7 @@
+// baguio — Tokio-inspired work-stealing async scheduler for Goose.
+c_sources = ["src/baguio.c", "src/baguio_sync.c", "src/baguio_task.c"];
+c_include = ["include"];
+c_flags_cc = ["-O2", "-std=c11"];
+c_libs_linux = ["pthread"];
+c_libs_macos = ["pthread"];
+exclude = ["examples", "test"];

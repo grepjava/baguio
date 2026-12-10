@@ -1,0 +1,24 @@
+# Compiled binaries from tests and examples
+test/test_deque_and_steal
+test/test_join_and_cancel
+test/test_timers
+test/test_sync
+test/test_coro_scheduler
+test/test_stress
+test/test_slab_recycle
+test/test_lifecycle
+test/test_coro_wakers
+examples/quickstart
+examples/work_stealing_demo
+examples/coro_runtime
+examples/pipeline
+examples/benchmark
+
+# Build artifacts
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+*.out
+.DS_Store
