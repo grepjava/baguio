@@ -4,4 +4,5 @@ c_include = ["include"];
 c_flags_cc = ["-O2", "-std=c11"];
 c_libs_linux = ["pthread"];
 c_libs_macos = ["pthread"];
+c_libs_windows = ["ws2_32"];
 exclude = ["examples", "test"];

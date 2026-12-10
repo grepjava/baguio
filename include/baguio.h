@@ -89,6 +89,9 @@ typedef struct {
     int64_t blocking_threads_idle;
     int64_t blocking_queue_depth;
     int64_t io_registrations;
+    int64_t global_queue_depth;
+    int64_t active_timers;
+    int64_t total_busy_duration_ns;
 } baguio_metrics_t;
 
 /* Per-worker observability metrics (all 8-byte fields, packed). */
@@ -99,8 +102,76 @@ typedef struct {
     int64_t tasks_stolen;
     int64_t local_depth;
     int64_t parks;
+    int64_t busy_duration_ns;
+    int64_t poll_min_ns;
+    int64_t poll_max_ns;
 } baguio_worker_metrics_t;
+
+/* Logarithmic poll-duration histogram (12 buckets: <=10us .. >50ms, packed). */
+#define BAGUIO_HIST_BUCKETS 12
+typedef struct {
+    int64_t total_samples;
+    int64_t total_ns;
+    int64_t mean_ns;
+    int64_t min_ns;
+    int64_t max_ns;
+    int64_t p50_ns;
+    int64_t p95_ns;
+    int64_t p99_ns;
+    int64_t b0;   /* <= 10 us */
+    int64_t b1;   /* <= 25 us */
+    int64_t b2;   /* <= 50 us */
+    int64_t b3;   /* <= 100 us */
+    int64_t b4;   /* <= 250 us */
+    int64_t b5;   /* <= 500 us */
+    int64_t b6;   /* <= 1 ms */
+    int64_t b7;   /* <= 2.5 ms */
+    int64_t b8;   /* <= 5 ms */
+    int64_t b9;   /* <= 10 ms */
+    int64_t b10;  /* <= 50 ms */
+    int64_t b11;  /* > 50 ms */
+} baguio_poll_histogram_t;
+
+/* Live task dump entry (64 bytes, all 8-byte fields, packed). */
+typedef struct {
+    uint64_t task_id;
+    uint64_t tag;
+    int64_t  state;         /* BAGUIO_TASK_DUMP_PARKED / NOTIFIED / RUNNING */
+    int64_t  poll_count;
+    int64_t  age_ns;        /* elapsed since spawn */
+    int64_t  since_poll_ns; /* elapsed since last poll, or -1 if never polled */
+    int64_t  wait_kind;     /* BAGUIO_WAIT_* */
+    uint64_t wait_resource; /* timer deadline, sync handle, io_id, target task_id, etc. */
+} baguio_task_dump_entry_t;
 #pragma pack(pop)
+
+/* Live task dump states */
+#define BAGUIO_TASK_DUMP_PARKED   0
+#define BAGUIO_TASK_DUMP_NOTIFIED 1
+#define BAGUIO_TASK_DUMP_RUNNING  2
+
+/* Task wait resource kinds (for live task dump / deadlock inspection) */
+#define BAGUIO_WAIT_NONE           0
+#define BAGUIO_WAIT_TIMER          1
+#define BAGUIO_WAIT_CHAN_RECV      2
+#define BAGUIO_WAIT_CHAN_SEND      3
+#define BAGUIO_WAIT_UNBOUNDED_RECV 4
+#define BAGUIO_WAIT_ONESHOT        5
+#define BAGUIO_WAIT_NOTIFY         6
+#define BAGUIO_WAIT_SEMAPHORE      7
+#define BAGUIO_WAIT_BARRIER        8
+#define BAGUIO_WAIT_MUTEX          9
+#define BAGUIO_WAIT_RWLOCK_READ    10
+#define BAGUIO_WAIT_RWLOCK_WRITE   11
+#define BAGUIO_WAIT_WATCH          12
+#define BAGUIO_WAIT_BROADCAST      13
+#define BAGUIO_WAIT_CANCEL_TOKEN   14
+#define BAGUIO_WAIT_JOIN           15
+#define BAGUIO_WAIT_JOIN_SET       16
+#define BAGUIO_WAIT_TRACKER        17
+#define BAGUIO_WAIT_IO_READABLE    18
+#define BAGUIO_WAIT_IO_WRITABLE    19
+#define BAGUIO_WAIT_SELECT         20
 
 /* Poll outcome constants */
 #define BAGUIO_POLL_READY     0
@@ -190,6 +261,11 @@ bool     baguio_rt_is_shutdown(uint64_t rt_handle);
 int64_t  baguio_rt_num_workers(uint64_t rt_handle);
 void     baguio_rt_metrics(uint64_t rt_handle, baguio_metrics_t *out);
 void     baguio_rt_worker_metrics(uint64_t rt_handle, int64_t worker_id, baguio_worker_metrics_t *out);
+void     baguio_rt_poll_histogram(uint64_t rt_handle, baguio_poll_histogram_t *out);
+void     baguio_rt_reset_poll_histogram(uint64_t rt_handle);
+int64_t  baguio_rt_dump_tasks(uint64_t rt_handle, gs_rref out);
+bool     baguio_task_dump_read(baguio_bytes_t buf, int64_t index, baguio_task_dump_entry_t *out);
+int64_t  baguio_rt_dump_tasks_text(uint64_t rt_handle, gs_rref out);
 int64_t  baguio_process_rss_bytes(void);
 
 /* --------------------------------------------------------------------------

@@ -17,6 +17,8 @@ test/test_udp
 test/test_fs
 test/test_process
 test/test_signal
+test/test_diagnostics
+test/test_soak
 examples/quickstart
 examples/work_stealing_demo
 examples/coro_runtime
@@ -24,6 +26,7 @@ examples/pipeline
 examples/benchmark
 examples/echo_server
 examples/http_server
+examples/http_bench
 
 # Build artifacts
 *.o

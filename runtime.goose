@@ -74,15 +74,21 @@ struct Metrics {
     blocking_threads_idle: i64  = 0,
     blocking_queue_depth: i64   = 0,
     io_registrations: i64       = 0,
+    global_queue_depth: i64     = 0,
+    active_timers: i64          = 0,
+    total_busy_duration_ns: i64 = 0,
 }
 
 struct WorkerMetrics {
-    worker_id: i64    = 0,
-    polls: i64        = 0,
-    steals: i64       = 0,
-    tasks_stolen: i64 = 0,
-    local_depth: i64  = 0,
-    parks: i64        = 0,
+    worker_id: i64        = 0,
+    polls: i64            = 0,
+    steals: i64           = 0,
+    tasks_stolen: i64     = 0,
+    local_depth: i64      = 0,
+    parks: i64            = 0,
+    busy_duration_ns: i64 = 0,
+    poll_min_ns: i64      = 0,
+    poll_max_ns: i64      = 0,
 }
 
 // Flat copyable handle to a baguio runtime instance (safe to pass to thread_spawn).

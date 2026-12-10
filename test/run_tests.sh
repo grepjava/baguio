@@ -24,6 +24,8 @@ TESTS=(
     test_fs
     test_process
     test_signal
+    test_diagnostics
+    test_soak
 )
 
 BUILT_BINS=()

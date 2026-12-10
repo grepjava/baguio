@@ -630,4 +630,115 @@ void baguio_child_close(uint64_t child_handle) {
     free(c);
 }
 
+#else /* _WIN32 — CreateProcessA subprocess backend */
+
+typedef struct {
+    char *program;
+    char *cmdline;
+    char *cwd;
+    bool  kill_on_drop;
+} bg_win_cmd_t;
+
+typedef struct {
+    HANDLE h_proc;
+    DWORD  pid;
+    bool   kill_on_drop;
+    bool   reaped;
+} bg_win_child_t;
+
+static char *wproc_dup(baguio_bytes_t b) {
+    size_t n = (b.data && b.len > 0) ? (size_t)b.len : 0u;
+    char *s = (char *)malloc(n + 1u);
+    if (!s) abort();
+    if (n > 0u) memcpy(s, b.data, n);
+    s[n] = '\0';
+    return s;
+}
+
+uint64_t baguio_cmd_create(baguio_bytes_t program) {
+    bg_win_cmd_t *c = (bg_win_cmd_t *)calloc(1, sizeof(*c));
+    c->program = wproc_dup(program);
+    c->cmdline = wproc_dup(program);
+    return (uint64_t)(uintptr_t)c;
+}
+void baguio_cmd_destroy(uint64_t h) {
+    bg_win_cmd_t *c = (bg_win_cmd_t *)(uintptr_t)h;
+    if (!c) return;
+    free(c->program); free(c->cmdline); free(c->cwd); free(c);
+}
+void baguio_cmd_arg(uint64_t h, baguio_bytes_t arg) {
+    bg_win_cmd_t *c = (bg_win_cmd_t *)(uintptr_t)h;
+    if (!c) return;
+    char *a = wproc_dup(arg);
+    size_t n = strlen(c->cmdline) + strlen(a) + 4u;
+    char *buf = (char *)malloc(n);
+    snprintf(buf, n, "%s \"%s\"", c->cmdline, a);
+    free(a); free(c->cmdline); c->cmdline = buf;
+}
+void baguio_cmd_env(uint64_t h, baguio_bytes_t k, baguio_bytes_t v) { (void)h;(void)k;(void)v; }
+void baguio_cmd_env_clear(uint64_t h) { (void)h; }
+void baguio_cmd_current_dir(uint64_t h, baguio_bytes_t d) {
+    bg_win_cmd_t *c = (bg_win_cmd_t *)(uintptr_t)h;
+    if (!c) return;
+    free(c->cwd); c->cwd = wproc_dup(d);
+}
+void baguio_cmd_stdin(uint64_t h, int64_t cfg)  { (void)h;(void)cfg; }
+void baguio_cmd_stdout(uint64_t h, int64_t cfg) { (void)h;(void)cfg; }
+void baguio_cmd_stderr(uint64_t h, int64_t cfg) { (void)h;(void)cfg; }
+void baguio_cmd_kill_on_drop(uint64_t h, bool e) {
+    bg_win_cmd_t *c = (bg_win_cmd_t *)(uintptr_t)h;
+    if (c) c->kill_on_drop = e;
+}
+
+uint64_t baguio_cmd_spawn(uint64_t drv_handle, uint64_t cmd_handle, baguio_child_info_t *info_out) {
+    (void)drv_handle;
+    if (info_out) memset(info_out, 0, sizeof(*info_out));
+    bg_win_cmd_t *c = (bg_win_cmd_t *)(uintptr_t)cmd_handle;
+    if (!c) return 0;
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+    if (!CreateProcessA(NULL, c->cmdline, NULL, NULL, FALSE, 0, NULL, c->cwd, &si, &pi)) {
+        return 0;
+    }
+    CloseHandle(pi.hThread);
+    bg_win_child_t *ch = (bg_win_child_t *)calloc(1, sizeof(*ch));
+    ch->h_proc = pi.hProcess;
+    ch->pid    = pi.dwProcessId;
+    ch->kill_on_drop = c->kill_on_drop;
+    if (info_out) info_out->pid = (int64_t)pi.dwProcessId;
+    return (uint64_t)(uintptr_t)ch;
+}
+
+bool baguio_child_try_wait(uint64_t h, int64_t *code_out, int64_t *signal_out) {
+    bg_win_child_t *ch = (bg_win_child_t *)(uintptr_t)h;
+    if (!ch || !ch->h_proc) return false;
+    if (WaitForSingleObject(ch->h_proc, 0) != WAIT_OBJECT_0) return false;
+    DWORD code = 0;
+    GetExitCodeProcess(ch->h_proc, &code);
+    ch->reaped = true;
+    if (code_out) *code_out = (int64_t)code;
+    if (signal_out) *signal_out = 0;
+    return true;
+}
+bool baguio_child_kill(uint64_t h) {
+    bg_win_child_t *ch = (bg_win_child_t *)(uintptr_t)h;
+    return (ch && ch->h_proc) ? (TerminateProcess(ch->h_proc, 1) != 0) : false;
+}
+bool baguio_child_signal(uint64_t h, int64_t k) { (void)k; return baguio_child_kill(h); }
+void baguio_child_close_stdin(uint64_t h)  { (void)h; }
+void baguio_child_close_stdout(uint64_t h) { (void)h; }
+void baguio_child_close_stderr(uint64_t h) { (void)h; }
+void baguio_child_close(uint64_t h) {
+    bg_win_child_t *ch = (bg_win_child_t *)(uintptr_t)h;
+    if (!ch) return;
+    if (!ch->reaped && ch->kill_on_drop && ch->h_proc) {
+        TerminateProcess(ch->h_proc, 1);
+        WaitForSingleObject(ch->h_proc, INFINITE);
+    }
+    if (ch->h_proc) CloseHandle(ch->h_proc);
+    free(ch);
+}
+
 #endif /* !_WIN32 */

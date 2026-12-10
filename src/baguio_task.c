@@ -210,6 +210,7 @@ bool baguio_cancel_token_register_waker(uint64_t tok_handle, uint64_t task_id) {
         return false;
     }
     bg_waker_list_push_task(&tok->wakers, task_id, 0);
+    bg_task_set_wait(tok->rt_handle, task_id, BAGUIO_WAIT_CANCEL_TOKEN, tok_handle);
     bg_mutex_unlock(&fam->mu);
     return true;
 }
@@ -273,9 +274,9 @@ struct bg_join_set {
     bool            destroyed;
 };
 
-static void join_set_unref(struct bg_join_set *js) {
-    if (!js) return;
-    if (atomic_fetch_sub_explicit(&js->refcount, 1, memory_order_acq_rel) == 1) {
+static void join_set_unref_n(struct bg_join_set *js, int64_t n) {
+    if (!js || n <= 0) return;
+    if (atomic_fetch_sub_explicit(&js->refcount, n, memory_order_acq_rel) == n) {
         free(js->active_ids);
         free(js->ready_ring);
         bg_waker_list_clear(&js->wakers);
@@ -283,6 +284,10 @@ static void join_set_unref(struct bg_join_set *js) {
         bg_mutex_destroy(&js->mu);
         free(js);
     }
+}
+
+static void join_set_unref(struct bg_join_set *js) {
+    join_set_unref_n(js, 1);
 }
 
 static void join_set_active_add_locked(struct bg_join_set *js, uint64_t task_id) {
@@ -460,25 +465,26 @@ static void join_set_detach_all_impl(struct bg_join_set *js, bool mark_destroyed
     }
     bg_mutex_unlock(&js->mu);
 
+    uint64_t rt_h = js->rt_handle;
+    int64_t detached_refs = 0;
     for (size_t i = 0; i < count; i++) {
         uint64_t tid = ids[i];
         bg_task_t *t = bg_rt_get_task(rt, tid);
         if (t) {
-            bool detached = false;
             bg_mutex_lock(&t->join_mu);
             if (gr_gen(atomic_load_explicit(&t->gen_refs, memory_order_acquire)) == tid_gen(tid) &&
                 t->join_set == js) {
                 t->join_set = NULL;
-                detached = true;
+                detached_refs++;
             }
             bg_mutex_unlock(&t->join_mu);
-            if (detached) {
-                join_set_unref(js);
-            }
         }
-        baguio_task_release(js->rt_handle, tid);
+        baguio_task_release(rt_h, tid);
     }
     free(ids);
+    if (detached_refs > 0) {
+        join_set_unref_n(js, detached_refs);
+    }
 }
 
 void baguio_join_set_detach_all(uint64_t js_handle) {
@@ -608,6 +614,7 @@ bool baguio_join_set_register_waker(uint64_t js_handle, uint64_t waiter_task_id)
         return false;
     }
     bg_waker_list_push_task(&js->wakers, waiter_task_id, 0);
+    bg_task_set_wait(js->rt_handle, waiter_task_id, BAGUIO_WAIT_JOIN_SET, js_handle);
     bg_mutex_unlock(&js->mu);
     return true;
 }
@@ -809,6 +816,7 @@ bool baguio_tracker_register_waker(uint64_t tr_handle, uint64_t waiter_task_id) 
         return false;
     }
     bg_waker_list_push_task(&tr->wakers, waiter_task_id, 0);
+    bg_task_set_wait(tr->rt_handle, waiter_task_id, BAGUIO_WAIT_TRACKER, tr_handle);
     bg_mutex_unlock(&tr->mu);
     return true;
 }

@@ -19,45 +19,16 @@
 #include <time.h>
 #include <errno.h>
 
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#else
-#include <pthread.h>
-#include <sched.h>
-#include <unistd.h>
-#endif
-
 /* ==========================================================================
  * Platform primitives (mutex, monotonic condvar, yield, clock)
  * ========================================================================== */
 
 #ifdef _WIN32
-typedef SRWLOCK bg_mutex_t;
-typedef CONDITION_VARIABLE bg_cond_t;
-
-static inline void bg_mutex_init(bg_mutex_t *m) { InitializeSRWLock(m); }
-static inline void bg_mutex_destroy(bg_mutex_t *m) { (void)m; }
-static inline void bg_mutex_lock(bg_mutex_t *m) { AcquireSRWLockExclusive(m); }
-static inline void bg_mutex_unlock(bg_mutex_t *m) { ReleaseSRWLockExclusive(m); }
-
-static inline void bg_cond_init(bg_cond_t *c) { InitializeConditionVariable(c); }
-static inline void bg_cond_destroy(bg_cond_t *c) { (void)c; }
-static inline void bg_cond_signal(bg_cond_t *c) { WakeConditionVariable(c); }
-static inline void bg_cond_broadcast(bg_cond_t *c) { WakeAllConditionVariable(c); }
-static inline void bg_cond_wait(bg_cond_t *c, bg_mutex_t *m) {
-    SleepConditionVariableSRW(c, m, INFINITE, 0);
-}
-static inline void bg_cond_timedwait_ns(bg_cond_t *c, bg_mutex_t *m, int64_t deadline_ns) {
-    int64_t now = baguio_clock_ns();
-    int64_t diff = deadline_ns - now;
-    if (diff <= 0) return;
-    DWORD ms = (DWORD)((diff + 999999LL) / 1000000LL);
-    if (ms == 0) ms = 1;
-    SleepConditionVariableSRW(c, m, ms, 0);
-}
-static inline void bg_cpu_yield(void) { SwitchToThread(); }
+#include "baguio_os_win.h"
 #else
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
 typedef pthread_mutex_t bg_mutex_t;
 typedef pthread_cond_t  bg_cond_t;
 
@@ -414,6 +385,12 @@ typedef struct bg_task {
     int64_t             raw_result;
     bg_buf_t            payload;
     bg_buf_t            result;
+    /* Live diagnostics & task dump metadata (atomic for lock-free inspection) */
+    _Atomic int64_t     spawned_ns;
+    _Atomic int64_t     last_poll_ns;
+    _Atomic int64_t     poll_count;
+    _Atomic int64_t     wait_kind;
+    _Atomic uint64_t    wait_resource;
     /* Join / JoinSet / TaskTracker coordination (protected by join_mu) */
     bg_mutex_t          join_mu;
     bg_cond_t           join_cv;
@@ -431,6 +408,8 @@ struct bg_timer_wheel   *bg_rt_get_timer_wheel(bg_runtime_t *rt);
 int64_t                  bg_rt_tasks_in_flight(bg_runtime_t *rt);
 void                     bg_rt_unpark_one(bg_runtime_t *rt, bool force);
 void                     bg_rt_record_timers_fired(bg_runtime_t *rt, int64_t count);
+void                     bg_task_set_wait(uint64_t rt_handle, uint64_t task_id,
+                                          int64_t wait_kind, uint64_t wait_resource);
 uint64_t                 bg_rt_alloc_blocking_task(bg_runtime_t *rt, int64_t from_worker,
                                                    uint64_t tag, int64_t arg0, int64_t arg1,
                                                    const uint8_t *bytes_data, int64_t bytes_len,
@@ -464,6 +443,7 @@ int64_t                bg_timer_wheel_now_ns(struct bg_timer_wheel *tw);
 bool                   bg_timer_wheel_is_paused(struct bg_timer_wheel *tw);
 bool                   bg_timer_wheel_auto_advance(struct bg_timer_wheel *tw);
 int64_t                bg_timer_wheel_next_deadline_ns(struct bg_timer_wheel *tw);
+int64_t                bg_timer_wheel_active_count(struct bg_timer_wheel *tw);
 bool                   bg_timer_wheel_try_auto_advance(struct bg_timer_wheel *tw, int64_t target_ns);
 uint64_t               bg_timer_at_ns_select(uint64_t rt_handle, int64_t deadline_ns,
                                              struct bg_select_set *sel, int64_t branch);

@@ -280,7 +280,11 @@ static int64_t select_watch_impl(const baguio_select_spec_t *spec,
 }
 
 int64_t baguio_select_watch_task(const baguio_select_spec_t *spec, uint64_t task_id, int64_t *reason_out) {
-    return select_watch_impl(spec, BG_WAKER_TASK, task_id, 0, -1, -1, reason_out, NULL);
+    int64_t res = select_watch_impl(spec, BG_WAKER_TASK, task_id, 0, -1, -1, reason_out, NULL);
+    if (res < 0 && spec) {
+        bg_task_set_wait(spec->rt_handle, task_id, BAGUIO_WAIT_SELECT, (uint64_t)spec->len);
+    }
+    return res;
 }
 
 int64_t baguio_select_watch_coro(const baguio_select_spec_t *spec, uint64_t c_handle,

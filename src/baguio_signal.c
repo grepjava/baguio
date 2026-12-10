@@ -257,4 +257,81 @@ bool baguio_signal_raise_self(int64_t sig_kind) {
     return raise(os_sig) == 0;
 }
 
+#else /* _WIN32 — ConsoleCtrlHandler + Winsock loopback wake socket */
+
+typedef struct {
+    uint64_t drv_handle;
+    uint64_t io_id;
+    SOCKET   write_sock;
+    int64_t  kind;
+} bg_win_sig_t;
+
+static bg_win_sig_t *g_win_ctrl_c = NULL;
+
+static BOOL WINAPI bg_win_ctrl_handler(DWORD ctrl_type) {
+    if ((ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT) &&
+        g_win_ctrl_c && g_win_ctrl_c->write_sock != INVALID_SOCKET) {
+        char tok = 1;
+        (void)send(g_win_ctrl_c->write_sock, &tok, 1, 0);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+void bg_signal_reset_in_child(void) {}
+
+uint64_t baguio_signal_subscribe(uint64_t drv_handle, int64_t sig_kind) {
+    struct bg_io_driver *drv = (struct bg_io_driver *)(uintptr_t)drv_handle;
+    if (!drv) return 0;
+    SOCKET pair[2];
+    if (bg_win_wake_pair_create(pair) != 0) return 0;
+    uint64_t io_id = bg_io_register_raw_fd(drv, (int)(intptr_t)pair[0], BG_IO_INTEREST_READ, 0u);
+    if (io_id == 0) { closesocket(pair[0]); closesocket(pair[1]); return 0; }
+    bg_win_sig_t *s = (bg_win_sig_t *)calloc(1, sizeof(*s));
+    s->drv_handle = drv_handle;
+    s->io_id      = io_id;
+    s->write_sock = pair[1];
+    s->kind       = sig_kind;
+    if (sig_kind == BAGUIO_SIG_INT || sig_kind == BAGUIO_SIG_TERM) {
+        g_win_ctrl_c = s;
+        SetConsoleCtrlHandler(bg_win_ctrl_handler, TRUE);
+    }
+    return (uint64_t)(uintptr_t)s;
+}
+
+uint64_t baguio_signal_io_id(uint64_t sig_handle) {
+    bg_win_sig_t *s = (bg_win_sig_t *)(uintptr_t)sig_handle;
+    return s ? s->io_id : 0;
+}
+
+int64_t baguio_signal_try_recv(uint64_t sig_handle) {
+    bg_win_sig_t *s = (bg_win_sig_t *)(uintptr_t)sig_handle;
+    if (!s) return BAGUIO_IO_ERR;
+    uint8_t buf[64];
+    int64_t total = 0;
+    for (;;) {
+        int64_t n = bg_io_raw_read(s->drv_handle, s->io_id, buf, sizeof(buf));
+        if (n > 0) { total += n; continue; }
+        if (total > 0) return total;
+        return n;
+    }
+}
+
+void baguio_signal_close(uint64_t sig_handle) {
+    bg_win_sig_t *s = (bg_win_sig_t *)(uintptr_t)sig_handle;
+    if (!s) return;
+    if (g_win_ctrl_c == s) g_win_ctrl_c = NULL;
+    if (s->write_sock != INVALID_SOCKET) closesocket(s->write_sock);
+    baguio_io_close(s->drv_handle, s->io_id);
+    free(s);
+}
+
+bool baguio_signal_raise_self(int64_t sig_kind) {
+    if (g_win_ctrl_c && g_win_ctrl_c->kind == sig_kind && g_win_ctrl_c->write_sock != INVALID_SOCKET) {
+        char tok = 1;
+        return send(g_win_ctrl_c->write_sock, &tok, 1, 0) == 1;
+    }
+    return false;
+}
+
 #endif /* !_WIN32 */

@@ -574,6 +574,9 @@ static uint64_t tw_insert_impl(bg_runtime_t *rt, struct bg_timer_wheel *tw,
     tw->active_count++;
     bg_mutex_unlock(&tw->mu);
 
+    if (task_id != 0) {
+        bg_task_set_wait((uint64_t)(uintptr_t)rt, task_id, BAGUIO_WAIT_TIMER, (uint64_t)deadline_ns);
+    }
     if (earlier) {
         bg_rt_unpark_one(rt, true);
     }
@@ -798,14 +801,16 @@ int64_t baguio_timer_fire_due(uint64_t rt_handle, int64_t from_worker) {
     return total_fired;
 }
 
-int64_t baguio_timer_active_count(uint64_t rt_handle) {
-    bg_runtime_t *rt = bg_rt_from_handle(rt_handle);
-    if (!rt) return 0;
-    struct bg_timer_wheel *tw = bg_rt_get_timer_wheel(rt);
+int64_t bg_timer_wheel_active_count(struct bg_timer_wheel *tw) {
     if (!tw) return 0;
-
     bg_mutex_lock(&tw->mu);
     int64_t c = tw->active_count;
     bg_mutex_unlock(&tw->mu);
     return c;
+}
+
+int64_t baguio_timer_active_count(uint64_t rt_handle) {
+    bg_runtime_t *rt = bg_rt_from_handle(rt_handle);
+    if (!rt) return 0;
+    return bg_timer_wheel_active_count(bg_rt_get_timer_wheel(rt));
 }

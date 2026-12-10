@@ -179,6 +179,7 @@ bool baguio_oneshot_register_waker(uint64_t os_handle, uint64_t task_id) {
         return false;
     }
     bg_waker_list_push_task(&o->wakers, task_id, 0);
+    bg_task_set_wait(o->rt_handle, task_id, BAGUIO_WAIT_ONESHOT, os_handle);
     bg_mutex_unlock(&o->mu);
     return true;
 }
@@ -549,6 +550,8 @@ bool baguio_chan_register_recv_waker(uint64_t ch_handle, uint64_t task_id) {
         return false;
     }
     bg_waker_list_push_task(&ch->recv_wakers, task_id, 0);
+    bg_task_set_wait(ch->rt_handle, task_id, BAGUIO_WAIT_UNBOUNDED_RECV, ch_handle);
+    bg_task_set_wait(ch->rt_handle, task_id, BAGUIO_WAIT_CHAN_RECV, ch_handle);
     bg_mutex_unlock(&ch->mu);
     return true;
 }
@@ -562,6 +565,7 @@ bool baguio_chan_register_send_waker(uint64_t ch_handle, uint64_t task_id) {
         return false;
     }
     bg_waker_list_push_task(&ch->send_wakers, task_id, 0);
+    bg_task_set_wait(ch->rt_handle, task_id, BAGUIO_WAIT_CHAN_SEND, ch_handle);
     bg_mutex_unlock(&ch->mu);
     return true;
 }
@@ -730,6 +734,7 @@ bool baguio_notify_register_waker(uint64_t n_handle, uint64_t task_id) {
         return false;
     }
     bg_waker_list_push_task(&n->wakers, task_id, 0);
+    bg_task_set_wait(n->rt_handle, task_id, BAGUIO_WAIT_NOTIFY, n_handle);
     bg_mutex_unlock(&n->mu);
     return true;
 }
@@ -875,6 +880,7 @@ bool baguio_sem_register_waker(uint64_t s_handle, uint64_t task_id, int64_t perm
         return false;
     }
     bg_waker_list_push_task(&s->wakers, task_id, permits);
+    bg_task_set_wait(s->rt_handle, task_id, BAGUIO_WAIT_SEMAPHORE, s_handle);
     bg_mutex_unlock(&s->mu);
     return true;
 }
@@ -999,6 +1005,7 @@ int64_t baguio_barrier_arrive_async(uint64_t b_handle, int64_t from_worker, uint
         return 2;
     }
     bg_waker_list_push_task(&b->wakers, task_id, 0);
+    bg_task_set_wait(b->rt_handle, task_id, BAGUIO_WAIT_BARRIER, b_handle);
     bg_mutex_unlock(&b->mu);
     return 0;
 }
@@ -1217,6 +1224,7 @@ bool baguio_mutex_register_waker(uint64_t m_handle, uint64_t task_id) {
     w->kind    = BG_WAKER_TASK;
     w->task_id = task_id;
     bg_lock_q_push(&m->waiters, w);
+    bg_task_set_wait(m->rt_handle, task_id, BAGUIO_WAIT_MUTEX, m_handle);
     bg_mutex_unlock(&m->mu);
     return true;
 }
@@ -1469,6 +1477,7 @@ bool baguio_rwlock_register_read_waker(uint64_t rw_handle, uint64_t task_id) {
     w->is_writer = false;
     w->task_id   = task_id;
     bg_lock_q_push(&rw->waiters, w);
+    bg_task_set_wait(rw->rt_handle, task_id, BAGUIO_WAIT_RWLOCK_READ, rw_handle);
     bg_mutex_unlock(&rw->mu);
     return true;
 }
@@ -1489,6 +1498,7 @@ bool baguio_rwlock_register_write_waker(uint64_t rw_handle, uint64_t task_id) {
     w->is_writer = true;
     w->task_id   = task_id;
     bg_lock_q_push(&rw->waiters, w);
+    bg_task_set_wait(rw->rt_handle, task_id, BAGUIO_WAIT_RWLOCK_WRITE, rw_handle);
     bg_mutex_unlock(&rw->mu);
     return true;
 }
@@ -1762,6 +1772,7 @@ bool baguio_watch_register_waker(uint64_t w_handle, uint64_t seen_version, uint6
         return false;
     }
     bg_waker_list_push_task(&w->wakers, task_id, 0);
+    bg_task_set_wait(w->rt_handle, task_id, BAGUIO_WAIT_WATCH, w_handle);
     bg_mutex_unlock(&w->mu);
     return true;
 }
@@ -2021,6 +2032,7 @@ bool baguio_broadcast_register_waker(uint64_t bc_handle, uint64_t next_seq, uint
         return false;
     }
     bg_waker_list_push_task(&bc->wakers, task_id, 0);
+    bg_task_set_wait(bc->rt_handle, task_id, BAGUIO_WAIT_BROADCAST, bc_handle);
     bg_mutex_unlock(&bc->mu);
     return true;
 }

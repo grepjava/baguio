@@ -3,6 +3,8 @@
  */
 
 #include "baguio_internal.h"
+#include <limits.h>
+#include <inttypes.h>
 
 #if defined(__APPLE__)
 #include <mach/mach.h>
@@ -201,11 +203,20 @@ typedef struct {
     bool             parked;
     bool             notified;
 
-    /* Per-worker stats */
+    /* Per-worker stats & poll-duration histogram (lock-free hot path) */
+    int64_t          poll_start_ns;
     _Atomic int64_t  polls;
     _Atomic int64_t  steals;
     _Atomic int64_t  tasks_stolen;
     _Atomic int64_t  parks;
+    _Atomic int64_t  busy_duration_ns;
+    _Atomic int64_t  poll_min_ns;
+    _Atomic int64_t  poll_max_ns;
+    _Atomic int64_t  hist_buckets[BAGUIO_HIST_BUCKETS];
+    _Atomic int64_t  hist_samples;
+    _Atomic int64_t  hist_total_ns;
+    _Atomic int64_t  hist_min_ns;
+    _Atomic int64_t  hist_max_ns;
 } bg_worker_t;
 
 struct bg_runtime {
@@ -307,6 +318,14 @@ void bg_rt_record_timers_fired(bg_runtime_t *rt, int64_t count) {
     }
 }
 
+void bg_task_set_wait(uint64_t rt_handle, uint64_t task_id, int64_t wait_kind, uint64_t wait_resource) {
+    bg_runtime_t *rt = bg_rt_from_handle(rt_handle);
+    bg_task_t *t = bg_rt_get_task(rt, task_id);
+    if (!t) return;
+    atomic_store_explicit(&t->wait_resource, wait_resource, memory_order_relaxed);
+    atomic_store_explicit(&t->wait_kind, wait_kind, memory_order_release);
+}
+
 /* ==========================================================================
  * Generation-Tagged Task Slab Helpers (ABA-safe Recycling)
  * ========================================================================== */
@@ -356,6 +375,11 @@ static void rt_recycle_task(bg_runtime_t *rt, bg_task_t *t, uint32_t expected_ge
     t->tracker  = NULL;
     bg_buf_reset_retain(&t->payload);
     bg_buf_reset_retain(&t->result);
+    atomic_store_explicit(&t->wait_kind, BAGUIO_WAIT_NONE, memory_order_relaxed);
+    atomic_store_explicit(&t->wait_resource, 0u, memory_order_relaxed);
+    atomic_store_explicit(&t->poll_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&t->last_poll_ns, 0, memory_order_relaxed);
+    atomic_store_explicit(&t->spawned_ns, 0, memory_order_relaxed);
     atomic_store_explicit(&t->state, 0u, memory_order_release);
     bg_cond_broadcast(&t->join_cv);
     bg_mutex_unlock(&t->join_mu);
@@ -460,6 +484,8 @@ static bg_task_t *rt_alloc_task(bg_runtime_t *rt, int64_t from_worker, bool deta
         bg_mutex_unlock(&rt->slab_mu);
     }
 
+    if (!t) abort();
+
     uint32_t gen;
     if (!reused) {
         gen = 1u;
@@ -484,6 +510,11 @@ static bg_task_t *rt_alloc_task(bg_runtime_t *rt, int64_t from_worker, bool deta
     t->raw_result = 0;
     t->join_set   = NULL;
     t->tracker    = NULL;
+    atomic_store_explicit(&t->spawned_ns, baguio_clock_ns(), memory_order_relaxed);
+    atomic_store_explicit(&t->last_poll_ns, 0, memory_order_relaxed);
+    atomic_store_explicit(&t->poll_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&t->wait_kind, BAGUIO_WAIT_NONE, memory_order_relaxed);
+    atomic_store_explicit(&t->wait_resource, 0u, memory_order_relaxed);
     atomic_store_explicit(&t->state, TASK_STATE_NOTIFIED, memory_order_relaxed);
     atomic_store_explicit(&t->wake_reason, BAGUIO_WAKE_READY, memory_order_relaxed);
     atomic_store_explicit(&t->gen_refs, pack_gen_refs(gen, init_refs), memory_order_release);
@@ -789,10 +820,21 @@ static uint64_t rt_create_impl(const baguio_config_t *cfg, bool current_thread) 
         bg_cond_init(&w->park_cv);
         w->parked   = false;
         w->notified = false;
+        w->poll_start_ns = 0;
         atomic_init(&w->polls, 0);
         atomic_init(&w->steals, 0);
         atomic_init(&w->tasks_stolen, 0);
         atomic_init(&w->parks, 0);
+        atomic_init(&w->busy_duration_ns, 0);
+        atomic_init(&w->poll_min_ns, INT64_MAX);
+        atomic_init(&w->poll_max_ns, 0);
+        for (int b = 0; b < BAGUIO_HIST_BUCKETS; b++) {
+            atomic_init(&w->hist_buckets[b], 0);
+        }
+        atomic_init(&w->hist_samples, 0);
+        atomic_init(&w->hist_total_ns, 0);
+        atomic_init(&w->hist_min_ns, INT64_MAX);
+        atomic_init(&w->hist_max_ns, 0);
     }
 
     bg_mutex_init(&rt->inject_mu);
@@ -1037,19 +1079,314 @@ void baguio_rt_metrics(uint64_t rt_handle, baguio_metrics_t *out) {
                              &out->blocking_threads_idle,
                              &out->blocking_queue_depth);
     struct bg_io_driver *drv = atomic_load_explicit(&rt->io_driver, memory_order_acquire);
-    out->io_registrations = drv ? bg_io_driver_active_count(drv) : 0;
+    out->io_registrations   = drv ? bg_io_driver_active_count(drv) : 0;
+    out->global_queue_depth = atomic_load_explicit(&rt->inject_len, memory_order_relaxed);
+    out->active_timers      = rt->timers ? bg_timer_wheel_active_count(rt->timers) : 0;
+    int64_t total_busy = 0;
+    for (int64_t i = 0; i < rt->num_workers; i++) {
+        total_busy += atomic_load_explicit(&rt->workers[i].busy_duration_ns, memory_order_relaxed);
+    }
+    out->total_busy_duration_ns = total_busy;
 }
 
 void baguio_rt_worker_metrics(uint64_t rt_handle, int64_t worker_id, baguio_worker_metrics_t *out) {
     bg_runtime_t *rt = bg_rt_from_handle(rt_handle);
     if (!rt || !out || worker_id < 0 || worker_id >= rt->num_workers) return;
     bg_worker_t *w = &rt->workers[worker_id];
-    out->worker_id    = worker_id;
-    out->polls        = atomic_load_explicit(&w->polls, memory_order_relaxed);
-    out->steals       = atomic_load_explicit(&w->steals, memory_order_relaxed);
-    out->tasks_stolen = atomic_load_explicit(&w->tasks_stolen, memory_order_relaxed);
-    out->local_depth  = (int64_t)local_queue_len(&w->local);
-    out->parks        = atomic_load_explicit(&w->parks, memory_order_relaxed);
+    int64_t polls  = atomic_load_explicit(&w->polls, memory_order_relaxed);
+    int64_t pmin   = atomic_load_explicit(&w->poll_min_ns, memory_order_relaxed);
+    out->worker_id        = worker_id;
+    out->polls            = polls;
+    out->steals           = atomic_load_explicit(&w->steals, memory_order_relaxed);
+    out->tasks_stolen     = atomic_load_explicit(&w->tasks_stolen, memory_order_relaxed);
+    out->local_depth      = (int64_t)local_queue_len(&w->local);
+    out->parks            = atomic_load_explicit(&w->parks, memory_order_relaxed);
+    out->busy_duration_ns = atomic_load_explicit(&w->busy_duration_ns, memory_order_relaxed);
+    out->poll_min_ns      = (polls > 0 && pmin != INT64_MAX) ? pmin : 0;
+    out->poll_max_ns      = atomic_load_explicit(&w->poll_max_ns, memory_order_relaxed);
+}
+
+static const int64_t BG_HIST_UPPER_NS[BAGUIO_HIST_BUCKETS - 1] = {
+    10000LL,      /* b0:  <= 10 us */
+    25000LL,      /* b1:  <= 25 us */
+    50000LL,      /* b2:  <= 50 us */
+    100000LL,     /* b3:  <= 100 us */
+    250000LL,     /* b4:  <= 250 us */
+    500000LL,     /* b5:  <= 500 us */
+    1000000LL,    /* b6:  <= 1 ms */
+    2500000LL,    /* b7:  <= 2.5 ms */
+    5000000LL,    /* b8:  <= 5 ms */
+    10000000LL,   /* b9:  <= 10 ms */
+    50000000LL    /* b10: <= 50 ms; b11: > 50 ms */
+};
+
+static inline int bg_hist_bucket_index(int64_t dur_ns) {
+    for (int i = 0; i < BAGUIO_HIST_BUCKETS - 1; i++) {
+        if (dur_ns <= BG_HIST_UPPER_NS[i]) return i;
+    }
+    return BAGUIO_HIST_BUCKETS - 1;
+}
+
+static inline void bg_atomic_min( _Atomic int64_t *slot, int64_t v) {
+    int64_t cur = atomic_load_explicit(slot, memory_order_relaxed);
+    while (v < cur && !atomic_compare_exchange_weak_explicit(slot, &cur, v,
+                                                             memory_order_relaxed, memory_order_relaxed)) {}
+}
+
+static inline void bg_atomic_max( _Atomic int64_t *slot, int64_t v) {
+    int64_t cur = atomic_load_explicit(slot, memory_order_relaxed);
+    while (v > cur && !atomic_compare_exchange_weak_explicit(slot, &cur, v,
+                                                             memory_order_relaxed, memory_order_relaxed)) {}
+}
+
+static inline void rt_worker_record_poll_end(bg_runtime_t *rt, int64_t worker_id) {
+    if (!rt || worker_id < 0 || worker_id >= rt->num_workers) return;
+    bg_worker_t *w = &rt->workers[worker_id];
+    if (w->current_task_settled) return;
+    w->current_task_settled = true;
+    int64_t start = w->poll_start_ns;
+    w->poll_start_ns = 0;
+    if (start <= 0) return;
+
+    int64_t dur = baguio_clock_ns() - start;
+    if (dur < 0) dur = 0;
+    atomic_fetch_add_explicit(&w->busy_duration_ns, dur, memory_order_relaxed);
+    bg_atomic_min(&w->poll_min_ns, dur);
+    bg_atomic_max(&w->poll_max_ns, dur);
+
+    int idx = bg_hist_bucket_index(dur);
+    atomic_fetch_add_explicit(&w->hist_buckets[idx], 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&w->hist_samples, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&w->hist_total_ns, dur, memory_order_relaxed);
+    bg_atomic_min(&w->hist_min_ns, dur);
+    bg_atomic_max(&w->hist_max_ns, dur);
+}
+
+static int64_t bg_hist_quantile_ns(const int64_t buckets[BAGUIO_HIST_BUCKETS],
+                                   int64_t total, int64_t min_ns, int64_t max_ns,
+                                   int64_t num, int64_t den) {
+    if (total <= 0) return 0;
+    int64_t target = (total * num + den - 1) / den;
+    if (target < 1) target = 1;
+    int64_t cum = 0;
+    for (int i = 0; i < BAGUIO_HIST_BUCKETS; i++) {
+        int64_t cnt = buckets[i];
+        if (cnt <= 0) continue;
+        if (cum + cnt >= target) {
+            int64_t lo = (i == 0) ? 0 : BG_HIST_UPPER_NS[i - 1];
+            int64_t hi = (i < BAGUIO_HIST_BUCKETS - 1) ? BG_HIST_UPPER_NS[i] : (max_ns > lo ? max_ns : lo);
+            int64_t est = lo + ((hi - lo) * (target - cum)) / cnt;
+            if (est < min_ns) est = min_ns;
+            if (est > max_ns) est = max_ns;
+            return est;
+        }
+        cum += cnt;
+    }
+    return max_ns;
+}
+
+void baguio_rt_poll_histogram(uint64_t rt_handle, baguio_poll_histogram_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    bg_runtime_t *rt = bg_rt_from_handle(rt_handle);
+    if (!rt) return;
+
+    int64_t buckets[BAGUIO_HIST_BUCKETS];
+    memset(buckets, 0, sizeof(buckets));
+    int64_t total_samples = 0;
+    int64_t total_ns      = 0;
+    int64_t min_ns        = INT64_MAX;
+    int64_t max_ns        = 0;
+
+    for (int64_t i = 0; i < rt->num_workers; i++) {
+        bg_worker_t *w = &rt->workers[i];
+        int64_t ws = atomic_load_explicit(&w->hist_samples, memory_order_relaxed);
+        total_samples += ws;
+        total_ns      += atomic_load_explicit(&w->hist_total_ns, memory_order_relaxed);
+        if (ws > 0) {
+            int64_t wmin = atomic_load_explicit(&w->hist_min_ns, memory_order_relaxed);
+            int64_t wmax = atomic_load_explicit(&w->hist_max_ns, memory_order_relaxed);
+            if (wmin < min_ns) min_ns = wmin;
+            if (wmax > max_ns) max_ns = wmax;
+        }
+        for (int b = 0; b < BAGUIO_HIST_BUCKETS; b++) {
+            buckets[b] += atomic_load_explicit(&w->hist_buckets[b], memory_order_relaxed);
+        }
+    }
+
+    if (total_samples == 0 || min_ns == INT64_MAX) min_ns = 0;
+    out->total_samples = total_samples;
+    out->total_ns      = total_ns;
+    out->mean_ns       = (total_samples > 0) ? (total_ns / total_samples) : 0;
+    out->min_ns        = min_ns;
+    out->max_ns        = max_ns;
+    out->p50_ns        = bg_hist_quantile_ns(buckets, total_samples, min_ns, max_ns, 50, 100);
+    out->p95_ns        = bg_hist_quantile_ns(buckets, total_samples, min_ns, max_ns, 95, 100);
+    out->p99_ns        = bg_hist_quantile_ns(buckets, total_samples, min_ns, max_ns, 99, 100);
+    out->b0  = buckets[0];
+    out->b1  = buckets[1];
+    out->b2  = buckets[2];
+    out->b3  = buckets[3];
+    out->b4  = buckets[4];
+    out->b5  = buckets[5];
+    out->b6  = buckets[6];
+    out->b7  = buckets[7];
+    out->b8  = buckets[8];
+    out->b9  = buckets[9];
+    out->b10 = buckets[10];
+    out->b11 = buckets[11];
+}
+
+void baguio_rt_reset_poll_histogram(uint64_t rt_handle) {
+    bg_runtime_t *rt = bg_rt_from_handle(rt_handle);
+    if (!rt) return;
+    for (int64_t i = 0; i < rt->num_workers; i++) {
+        bg_worker_t *w = &rt->workers[i];
+        for (int b = 0; b < BAGUIO_HIST_BUCKETS; b++) {
+            atomic_store_explicit(&w->hist_buckets[b], 0, memory_order_relaxed);
+        }
+        atomic_store_explicit(&w->hist_samples, 0, memory_order_relaxed);
+        atomic_store_explicit(&w->hist_total_ns, 0, memory_order_relaxed);
+        atomic_store_explicit(&w->hist_min_ns, INT64_MAX, memory_order_relaxed);
+        atomic_store_explicit(&w->hist_max_ns, 0, memory_order_relaxed);
+    }
+}
+
+static const char *bg_wait_kind_str(int64_t k) {
+    switch (k) {
+        case BAGUIO_WAIT_NONE:           return "none";
+        case BAGUIO_WAIT_TIMER:          return "timer";
+        case BAGUIO_WAIT_CHAN_RECV:      return "chan_recv";
+        case BAGUIO_WAIT_CHAN_SEND:      return "chan_send";
+        case BAGUIO_WAIT_UNBOUNDED_RECV: return "unbounded_recv";
+        case BAGUIO_WAIT_ONESHOT:        return "oneshot";
+        case BAGUIO_WAIT_NOTIFY:         return "notify";
+        case BAGUIO_WAIT_SEMAPHORE:      return "semaphore";
+        case BAGUIO_WAIT_BARRIER:        return "barrier";
+        case BAGUIO_WAIT_MUTEX:          return "mutex";
+        case BAGUIO_WAIT_RWLOCK_READ:    return "rwlock_read";
+        case BAGUIO_WAIT_RWLOCK_WRITE:   return "rwlock_write";
+        case BAGUIO_WAIT_WATCH:          return "watch";
+        case BAGUIO_WAIT_BROADCAST:      return "broadcast";
+        case BAGUIO_WAIT_CANCEL_TOKEN:   return "cancel_token";
+        case BAGUIO_WAIT_JOIN:           return "join";
+        case BAGUIO_WAIT_JOIN_SET:       return "join_set";
+        case BAGUIO_WAIT_TRACKER:        return "tracker";
+        case BAGUIO_WAIT_IO_READABLE:    return "io_readable";
+        case BAGUIO_WAIT_IO_WRITABLE:    return "io_writable";
+        case BAGUIO_WAIT_SELECT:         return "select";
+        default:                         return "unknown";
+    }
+}
+
+static const char *bg_task_dump_state_str(int64_t st) {
+    switch (st) {
+        case BAGUIO_TASK_DUMP_RUNNING:  return "RUNNING";
+        case BAGUIO_TASK_DUMP_NOTIFIED: return "NOTIFIED";
+        default:                        return "PARKED";
+    }
+}
+
+int64_t baguio_rt_dump_tasks(uint64_t rt_handle, gs_rref out) {
+    bg_runtime_t *rt = bg_rt_from_handle(rt_handle);
+    if (!rt) return 0;
+
+    int64_t now = baguio_clock_ns();
+    bg_mutex_lock(&rt->slab_mu);
+    uint32_t max_slots = rt->next_slot_idx;
+    bg_mutex_unlock(&rt->slab_mu);
+
+    int64_t count = 0;
+    for (uint32_t idx = 0; idx < max_slots; idx++) {
+        bg_task_t *t = rt_slot_ptr(rt, idx);
+        if (!t) continue;
+        uint64_t gr1 = atomic_load_explicit(&t->gen_refs, memory_order_acquire);
+        if (!(gr_refs(gr1) & TASK_REF_SCHEDULER)) continue;
+        uint32_t st = atomic_load_explicit(&t->state, memory_order_acquire);
+        if (st & (TASK_STATE_COMPLETE | TASK_STATE_CANCELLED)) continue;
+
+        baguio_task_dump_entry_t e;
+        memset(&e, 0, sizeof(e));
+        e.task_id       = pack_task_id(gr_gen(gr1), idx);
+        e.tag           = t->tag;
+        e.poll_count    = atomic_load_explicit(&t->poll_count, memory_order_relaxed);
+        int64_t sp      = atomic_load_explicit(&t->spawned_ns, memory_order_relaxed);
+        int64_t lp      = atomic_load_explicit(&t->last_poll_ns, memory_order_relaxed);
+        e.age_ns        = (sp > 0 && now >= sp) ? (now - sp) : 0;
+        e.since_poll_ns = (lp > 0 && now >= lp) ? (now - lp) : -1;
+        e.wait_kind     = atomic_load_explicit(&t->wait_kind, memory_order_acquire);
+        e.wait_resource = atomic_load_explicit(&t->wait_resource, memory_order_relaxed);
+        if (st & TASK_STATE_RUNNING)       e.state = BAGUIO_TASK_DUMP_RUNNING;
+        else if (st & TASK_STATE_NOTIFIED) e.state = BAGUIO_TASK_DUMP_NOTIFIED;
+        else                               e.state = BAGUIO_TASK_DUMP_PARKED;
+
+        /* Re-verify generation to avoid torn snapshot during concurrent recycle. */
+        uint64_t gr2 = atomic_load_explicit(&t->gen_refs, memory_order_acquire);
+        if (gr_gen(gr2) != gr_gen(gr1) || !(gr_refs(gr2) & TASK_REF_SCHEDULER)) continue;
+
+        gs_bld_append(out, (const uint8_t *)&e, (int64_t)sizeof(e));
+        count++;
+    }
+    return count;
+}
+
+bool baguio_task_dump_read(baguio_bytes_t buf, int64_t index, baguio_task_dump_entry_t *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!buf.data || index < 0) return false;
+    int64_t stride = (int64_t)sizeof(baguio_task_dump_entry_t);
+    int64_t offset = index * stride;
+    if (offset + stride > buf.len) return false;
+    memcpy(out, buf.data + offset, (size_t)stride);
+    return true;
+}
+
+int64_t baguio_rt_dump_tasks_text(uint64_t rt_handle, gs_rref out) {
+    bg_runtime_t *rt = bg_rt_from_handle(rt_handle);
+    if (!rt) return 0;
+
+    int64_t now = baguio_clock_ns();
+    bg_mutex_lock(&rt->slab_mu);
+    uint32_t max_slots = rt->next_slot_idx;
+    bg_mutex_unlock(&rt->slab_mu);
+
+    char line[256];
+    int64_t count = 0;
+    for (uint32_t idx = 0; idx < max_slots; idx++) {
+        bg_task_t *t = rt_slot_ptr(rt, idx);
+        if (!t) continue;
+        uint64_t gr1 = atomic_load_explicit(&t->gen_refs, memory_order_acquire);
+        if (!(gr_refs(gr1) & TASK_REF_SCHEDULER)) continue;
+        uint32_t st = atomic_load_explicit(&t->state, memory_order_acquire);
+        if (st & (TASK_STATE_COMPLETE | TASK_STATE_CANCELLED)) continue;
+
+        uint64_t tid    = pack_task_id(gr_gen(gr1), idx);
+        uint64_t tag    = t->tag;
+        int64_t  polls  = atomic_load_explicit(&t->poll_count, memory_order_relaxed);
+        int64_t  sp     = atomic_load_explicit(&t->spawned_ns, memory_order_relaxed);
+        int64_t  lp     = atomic_load_explicit(&t->last_poll_ns, memory_order_relaxed);
+        int64_t  age_us = (sp > 0 && now >= sp) ? ((now - sp) / 1000LL) : 0;
+        int64_t  lp_us  = (lp > 0 && now >= lp) ? ((now - lp) / 1000LL) : -1;
+        int64_t  wk     = atomic_load_explicit(&t->wait_kind, memory_order_acquire);
+        uint64_t wr     = atomic_load_explicit(&t->wait_resource, memory_order_relaxed);
+        int64_t  dst    = (st & TASK_STATE_RUNNING) ? BAGUIO_TASK_DUMP_RUNNING
+                        : ((st & TASK_STATE_NOTIFIED) ? BAGUIO_TASK_DUMP_NOTIFIED : BAGUIO_TASK_DUMP_PARKED);
+
+        uint64_t gr2 = atomic_load_explicit(&t->gen_refs, memory_order_acquire);
+        if (gr_gen(gr2) != gr_gen(gr1) || !(gr_refs(gr2) & TASK_REF_SCHEDULER)) continue;
+
+        int n = snprintf(line, sizeof(line),
+                         "task=0x%" PRIx64 " tag=%" PRIu64 " state=%s polls=%" PRId64
+                         " age=%" PRId64 "us since_poll=%" PRId64 "us wait=%s(0x%" PRIx64 ")\n",
+                         tid, tag, bg_task_dump_state_str(dst), polls,
+                         age_us, lp_us, bg_wait_kind_str(wk), wr);
+        if (n > 0) {
+            int64_t len = (n < (int)sizeof(line)) ? (int64_t)n : (int64_t)(sizeof(line) - 1);
+            gs_bld_append(out, (const uint8_t *)line, len);
+        }
+        count++;
+    }
+    return count;
 }
 
 /* ==========================================================================
@@ -1161,7 +1498,13 @@ static bool rt_begin_poll(bg_runtime_t *rt, bg_worker_t *w, uint64_t task_id, ba
         }
     }
 
+    int64_t poll_now = baguio_clock_ns();
+    w->poll_start_ns        = poll_now;
     w->current_task_settled = false;
+    atomic_store_explicit(&t->last_poll_ns, poll_now, memory_order_relaxed);
+    atomic_fetch_add_explicit(&t->poll_count, 1, memory_order_relaxed);
+    atomic_store_explicit(&t->wait_kind, BAGUIO_WAIT_NONE, memory_order_relaxed);
+    atomic_store_explicit(&t->wait_resource, 0u, memory_order_relaxed);
     atomic_fetch_add_explicit(&w->polls, 1, memory_order_relaxed);
     out->task_id     = t->task_id;
     out->tag         = t->tag;
@@ -1487,9 +1830,7 @@ static void rt_notify_task_finished(bg_runtime_t *rt, int64_t worker_id, bg_task
 static void rt_complete_task(uint64_t rt_handle, int64_t worker_id, uint64_t task_id,
                              bool is_bytes, int64_t raw_val, const uint8_t *bytes_data, int64_t bytes_len) {
     bg_runtime_t *rt = bg_rt_from_handle(rt_handle);
-    if (rt && worker_id >= 0 && worker_id < rt->num_workers) {
-        rt->workers[worker_id].current_task_settled = true;
-    }
+    rt_worker_record_poll_end(rt, worker_id);
     bg_task_t *t = bg_rt_get_task(rt, task_id);
     if (!t) return;
     uint32_t expected_gen = tid_gen(task_id);
@@ -1597,9 +1938,7 @@ static void rt_suspend_common(bg_runtime_t *rt, int64_t worker_id, bg_task_t *t,
 void baguio_task_suspend_bytes(uint64_t rt_handle, int64_t worker_id, uint64_t task_id,
                                baguio_bytes_t state, bool reschedule_now) {
     bg_runtime_t *rt = bg_rt_from_handle(rt_handle);
-    if (rt && worker_id >= 0 && worker_id < rt->num_workers) {
-        rt->workers[worker_id].current_task_settled = true;
-    }
+    rt_worker_record_poll_end(rt, worker_id);
     bg_task_t *t = bg_rt_get_task(rt, task_id);
     if (!t) return;
     bg_buf_set(&t->payload, state.data, state.len);
@@ -1609,9 +1948,7 @@ void baguio_task_suspend_bytes(uint64_t rt_handle, int64_t worker_id, uint64_t t
 void baguio_task_suspend_raw(uint64_t rt_handle, int64_t worker_id, uint64_t task_id,
                              int64_t arg0, int64_t arg1, bool reschedule_now) {
     bg_runtime_t *rt = bg_rt_from_handle(rt_handle);
-    if (rt && worker_id >= 0 && worker_id < rt->num_workers) {
-        rt->workers[worker_id].current_task_settled = true;
-    }
+    rt_worker_record_poll_end(rt, worker_id);
     bg_task_t *t = bg_rt_get_task(rt, task_id);
     if (!t) return;
     t->arg0 = arg0;
@@ -1844,6 +2181,7 @@ bool baguio_join_register_waker(uint64_t rt_handle, uint64_t target_task_id, uin
         return false;
     }
     bg_waker_list_push_task(&t->join_wakers, waiter_task_id, 0);
+    bg_task_set_wait(rt_handle, waiter_task_id, BAGUIO_WAIT_JOIN, target_task_id);
     bg_mutex_unlock(&t->join_mu);
     return true;
 }

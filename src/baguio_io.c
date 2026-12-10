@@ -431,6 +431,7 @@ static uint64_t io_register_fd_ex(struct bg_io_driver *drv, int fd,
     if (drv->free_head != BG_IO_FREE_NIL) {
         idx = drv->free_head;
         reg = io_slot_ptr(drv, idx);
+        if (!reg) abort();
         drv->free_head = reg->free_next;
         reg->free_next = BG_IO_FREE_NIL;
     } else {
@@ -573,6 +574,7 @@ void baguio_io_close(uint64_t drv_handle, uint64_t io_id) {
 
     if (fd_to_close >= 0) {
 #if defined(__linux__)
+        (void)close_interest;
         (void)epoll_ctl(drv->poll_fd, EPOLL_CTL_DEL, fd_to_close, NULL);
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
         struct kevent kevs[2];
@@ -650,6 +652,8 @@ static bool io_register_task_waker(uint64_t drv_handle, uint64_t io_id, uint64_t
         return false;
     }
     bg_waker_list_push_task(is_write ? &reg->write_wakers : &reg->read_wakers, task_id, 0);
+    bg_task_set_wait(drv->wake_rt_handle, task_id,
+                     is_write ? BAGUIO_WAIT_IO_WRITABLE : BAGUIO_WAIT_IO_READABLE, io_id);
     bg_mutex_unlock(&reg->mu);
     return true;
 }
@@ -1302,47 +1306,609 @@ uint64_t baguio_unix_connect(uint64_t drv_handle, baguio_bytes_t path, int64_t *
     return id;
 }
 
-#else /* _WIN32 stub — full Windows IOCP / Winsock2 lands in Phase 7 */
+#else /* _WIN32 — Winsock2 WSAPoll edge-triggered I/O reactor */
 
-struct bg_io_driver { int unused; };
-struct bg_io_driver *bg_io_driver_create(uint64_t wake_rt_handle) { (void)wake_rt_handle; return NULL; }
-void bg_io_driver_destroy(struct bg_io_driver *drv) { (void)drv; }
-bool bg_io_driver_try_acquire_lease(struct bg_io_driver *drv) { (void)drv; return false; }
-void bg_io_driver_release_lease(struct bg_io_driver *drv) { (void)drv; }
-void bg_io_driver_wake(struct bg_io_driver *drv) { (void)drv; }
-int64_t bg_io_driver_turn(struct bg_io_driver *drv, int64_t timeout_ms, int64_t from_worker) {
-    (void)drv; (void)timeout_ms; (void)from_worker; return 0;
+#define IO_WIN_MAX_REG 4096
+
+typedef struct {
+    bg_mutex_t       mu;
+    SOCKET           sock;
+    bool             open;
+    uint32_t         interest;
+    _Atomic uint32_t gen;
+    _Atomic uint64_t state;
+    bg_waker_list_t  read_wakers;
+    bg_waker_list_t  write_wakers;
+} bg_win_io_reg_t;
+
+struct bg_io_driver {
+    uint64_t         wake_rt_handle;
+    SOCKET           wake_pair[2]; /* [0]=read, [1]=write */
+    _Atomic bool     wake_pending;
+    _Atomic bool     lease_held;
+    _Atomic int64_t  active_count;
+    bg_mutex_t       slab_mu;
+    bg_win_io_reg_t *regs;
+    uint32_t         cap;
+};
+
+static inline uint64_t win_pack_io_id(uint32_t gen, uint32_t idx) {
+    return ((uint64_t)gen << 32) | (uint64_t)idx;
 }
-int64_t bg_io_driver_active_count(struct bg_io_driver *drv) { (void)drv; return 0; }
-int64_t baguio_io_active_count(uint64_t drv_handle) { (void)drv_handle; return 0; }
-int64_t baguio_io_readiness(uint64_t d, uint64_t i) { (void)d; (void)i; return BAGUIO_IO_ERR; }
-bool baguio_io_register_readable_waker(uint64_t d, uint64_t i, uint64_t t) { (void)d; (void)i; (void)t; return false; }
-bool baguio_io_register_writable_waker(uint64_t d, uint64_t i, uint64_t t) { (void)d; (void)i; (void)t; return false; }
-int64_t baguio_io_register_readable_coro_waker(uint64_t d, uint64_t i, uint64_t c, int64_t w, int64_t s) { (void)d;(void)i;(void)c;(void)w;(void)s; return BAGUIO_CORO_WAIT_CLOSED; }
-int64_t baguio_io_register_writable_coro_waker(uint64_t d, uint64_t i, uint64_t c, int64_t w, int64_t s) { (void)d;(void)i;(void)c;(void)w;(void)s; return BAGUIO_CORO_WAIT_CLOSED; }
-int64_t bg_io_register_readable_select(uint64_t d, uint64_t i, struct bg_select_set *sel, int64_t b) { (void)d;(void)i; return bg_select_try_claim(sel, b, BAGUIO_WAKE_CLOSED) ? 1 : -1; }
-int64_t bg_io_register_writable_select(uint64_t d, uint64_t i, struct bg_select_set *sel, int64_t b) { (void)d;(void)i; return bg_select_try_claim(sel, b, BAGUIO_WAKE_CLOSED) ? 1 : -1; }
-int64_t baguio_io_try_read(uint64_t d, uint64_t i, gs_rref o, int64_t m) { (void)d;(void)i;(void)o;(void)m; return BAGUIO_IO_ERR; }
-int64_t baguio_io_try_write(uint64_t d, uint64_t i, baguio_bytes_t b) { (void)d;(void)i;(void)b; return BAGUIO_IO_ERR; }
-bool baguio_io_shutdown_write(uint64_t d, uint64_t i) { (void)d;(void)i; return false; }
-void baguio_io_close(uint64_t d, uint64_t i) { (void)d;(void)i; }
-uint64_t baguio_tcp_bind(uint64_t d, baguio_bytes_t a, int64_t p, int64_t bl) { (void)d;(void)a;(void)p;(void)bl; return 0; }
-int64_t baguio_tcp_local_port(uint64_t d, uint64_t i) { (void)d;(void)i; return -1; }
-int64_t baguio_tcp_peer_port(uint64_t d, uint64_t i) { (void)d;(void)i; return -1; }
-int64_t baguio_tcp_try_accept(uint64_t d, uint64_t l, uint64_t *o) { (void)d;(void)l;(void)o; return BAGUIO_IO_ERR; }
-uint64_t baguio_tcp_connect(uint64_t d, baguio_bytes_t a, int64_t p, int64_t *s) { (void)d;(void)a;(void)p;(void)s; return 0; }
-int64_t baguio_tcp_finish_connect(uint64_t d, uint64_t i) { (void)d;(void)i; return -1; }
-bool baguio_tcp_set_nodelay(uint64_t d, uint64_t i, bool e) { (void)d;(void)i;(void)e; return false; }
-uint64_t baguio_udp_bind(uint64_t d, baguio_bytes_t a, int64_t p) { (void)d;(void)a;(void)p; return 0; }
-int64_t baguio_udp_local_port(uint64_t d, uint64_t i) { (void)d;(void)i; return -1; }
-int64_t baguio_udp_try_send_to(uint64_t d, uint64_t i, baguio_bytes_t b, baguio_bytes_t a, int64_t p) { (void)d;(void)i;(void)b;(void)a;(void)p; return BAGUIO_IO_ERR; }
-int64_t baguio_udp_try_recv_from(uint64_t d, uint64_t i, gs_rref o, int64_t m, gs_rref pa, int64_t *pp) { (void)d;(void)i;(void)o;(void)m;(void)pa;(void)pp; return BAGUIO_IO_ERR; }
-bool baguio_udp_join_multicast_v4(uint64_t d, uint64_t i, baguio_bytes_t m, baguio_bytes_t f) { (void)d;(void)i;(void)m;(void)f; return false; }
+static inline uint32_t win_id_gen(uint64_t id) { return (uint32_t)(id >> 32); }
+static inline uint32_t win_id_idx(uint64_t id) { return (uint32_t)(id & 0xFFFFFFFFu); }
+
+static inline uint32_t win_state_bits(uint64_t st) { return (uint32_t)(st & 0xFFFFFFFFu); }
+static inline uint64_t win_state_bump(uint64_t old_st, uint32_t add_bits) {
+    uint32_t ep   = (uint32_t)(old_st >> 32) + 1u;
+    uint32_t bits = (uint32_t)(old_st & 0xFFFFFFFFu) | add_bits;
+    return ((uint64_t)ep << 32) | (uint64_t)bits;
+}
+
+static bg_win_io_reg_t *win_get_reg(struct bg_io_driver *drv, uint64_t io_id) {
+    if (!drv || io_id == 0) return NULL;
+    uint32_t idx = win_id_idx(io_id);
+    if (idx >= drv->cap) return NULL;
+    bg_win_io_reg_t *r = &drv->regs[idx];
+    if (atomic_load_explicit(&r->gen, memory_order_acquire) != win_id_gen(io_id)) return NULL;
+    return r;
+}
+
+static void win_clear_ready(bg_win_io_reg_t *reg, uint64_t before, uint32_t clear_bit) {
+    uint64_t cur = before;
+    for (;;) {
+        if ((cur >> 32) != (before >> 32)) return;
+        uint64_t next = (cur & ~((uint64_t)clear_bit));
+        if (atomic_compare_exchange_weak_explicit(&reg->state, &cur, next,
+                                                  memory_order_acq_rel, memory_order_acquire)) {
+            return;
+        }
+    }
+}
+
+struct bg_io_driver *bg_io_driver_create(uint64_t wake_rt_handle) {
+    bg_win_wsa_init();
+    struct bg_io_driver *drv = (struct bg_io_driver *)calloc(1, sizeof(*drv));
+    if (!drv) abort();
+    drv->wake_rt_handle = wake_rt_handle;
+    if (bg_win_wake_pair_create(drv->wake_pair) != 0) {
+        free(drv);
+        return NULL;
+    }
+    atomic_init(&drv->wake_pending, false);
+    atomic_init(&drv->lease_held, false);
+    atomic_init(&drv->active_count, 0);
+    bg_mutex_init(&drv->slab_mu);
+    drv->cap  = IO_WIN_MAX_REG;
+    drv->regs = (bg_win_io_reg_t *)calloc(drv->cap, sizeof(bg_win_io_reg_t));
+    if (!drv->regs) abort();
+    for (uint32_t i = 0; i < drv->cap; i++) {
+        bg_mutex_init(&drv->regs[i].mu);
+        drv->regs[i].sock = INVALID_SOCKET;
+        atomic_init(&drv->regs[i].gen, 1u);
+        atomic_init(&drv->regs[i].state, 0u);
+        bg_waker_list_init(&drv->regs[i].read_wakers);
+        bg_waker_list_init(&drv->regs[i].write_wakers);
+    }
+    return drv;
+}
+
+void bg_io_driver_destroy(struct bg_io_driver *drv) {
+    if (!drv) return;
+    for (uint32_t i = 0; i < drv->cap; i++) {
+        bg_win_io_reg_t *r = &drv->regs[i];
+        bg_mutex_lock(&r->mu);
+        if (r->open && r->sock != INVALID_SOCKET) {
+            closesocket(r->sock);
+            r->sock = INVALID_SOCKET;
+            r->open = false;
+        }
+        bg_waker_list_clear(&r->read_wakers);
+        bg_waker_list_clear(&r->write_wakers);
+        bg_mutex_unlock(&r->mu);
+        bg_mutex_destroy(&r->mu);
+    }
+    free(drv->regs);
+    if (drv->wake_pair[0] != INVALID_SOCKET) closesocket(drv->wake_pair[0]);
+    if (drv->wake_pair[1] != INVALID_SOCKET) closesocket(drv->wake_pair[1]);
+    bg_mutex_destroy(&drv->slab_mu);
+    free(drv);
+}
+
+bool bg_io_driver_try_acquire_lease(struct bg_io_driver *drv) {
+    if (!drv) return false;
+    bool expected = false;
+    return atomic_compare_exchange_strong_explicit(&drv->lease_held, &expected, true,
+                                                   memory_order_acq_rel, memory_order_acquire);
+}
+
+void bg_io_driver_release_lease(struct bg_io_driver *drv) {
+    if (!drv) return;
+    atomic_store_explicit(&drv->lease_held, false, memory_order_release);
+}
+
+void bg_io_driver_wake(struct bg_io_driver *drv) {
+    if (!drv || drv->wake_pair[1] == INVALID_SOCKET) return;
+    if (!atomic_exchange_explicit(&drv->wake_pending, true, memory_order_acq_rel)) {
+        char b = 1;
+        (void)send(drv->wake_pair[1], &b, 1, 0);
+    }
+}
+
+static uint64_t win_register_socket(struct bg_io_driver *drv, SOCKET s,
+                                    uint32_t interest, uint32_t init_bits) {
+    if (!drv || s == INVALID_SOCKET) return 0;
+    (void)bg_win_set_nonblock(s);
+    bg_mutex_lock(&drv->slab_mu);
+    uint32_t found = drv->cap;
+    for (uint32_t i = 0; i < drv->cap; i++) {
+        if (!drv->regs[i].open) {
+            found = i;
+            break;
+        }
+    }
+    if (found == drv->cap) {
+        bg_mutex_unlock(&drv->slab_mu);
+        return 0;
+    }
+    bg_win_io_reg_t *r = &drv->regs[found];
+    bg_mutex_lock(&r->mu);
+    uint32_t g = atomic_load_explicit(&r->gen, memory_order_relaxed);
+    if (g == 0) g = 1u;
+    r->sock     = s;
+    r->open     = true;
+    r->interest = interest;
+    atomic_store_explicit(&r->state, (uint64_t)init_bits, memory_order_release);
+    bg_waker_list_init(&r->read_wakers);
+    bg_waker_list_init(&r->write_wakers);
+    bg_mutex_unlock(&r->mu);
+    atomic_fetch_add_explicit(&drv->active_count, 1, memory_order_relaxed);
+    bg_mutex_unlock(&drv->slab_mu);
+    bg_io_driver_wake(drv);
+    return win_pack_io_id(g, found);
+}
+
+uint64_t bg_io_register_raw_fd(struct bg_io_driver *drv, int fd,
+                               uint32_t interest, uint32_t init_readiness) {
+    return win_register_socket(drv, (SOCKET)(intptr_t)fd, interest, init_readiness);
+}
+
+int64_t bg_io_driver_turn(struct bg_io_driver *drv, int64_t timeout_ms, int64_t from_worker) {
+    if (!drv) return 0;
+    WSAPOLLFD fds[IO_WIN_MAX_REG + 1];
+    uint32_t  map_idx[IO_WIN_MAX_REG + 1];
+    ULONG nfds = 0;
+
+    fds[nfds].fd      = drv->wake_pair[0];
+    fds[nfds].events  = POLLRDNORM;
+    fds[nfds].revents = 0;
+    map_idx[nfds]     = UINT32_MAX;
+    nfds++;
+
+    bg_mutex_lock(&drv->slab_mu);
+    for (uint32_t i = 0; i < drv->cap; i++) {
+        bg_win_io_reg_t *r = &drv->regs[i];
+        if (!r->open || r->sock == INVALID_SOCKET) continue;
+        SHORT ev = 0;
+        uint32_t cur = win_state_bits(atomic_load_explicit(&r->state, memory_order_relaxed));
+        if ((r->interest & BG_IO_INTEREST_READ) && !(cur & BAGUIO_IO_READABLE))  ev |= POLLRDNORM;
+        if ((r->interest & BG_IO_INTEREST_WRITE) && !(cur & BAGUIO_IO_WRITABLE)) ev |= POLLWRNORM;
+        if (ev == 0) continue;
+        fds[nfds].fd      = r->sock;
+        fds[nfds].events  = ev;
+        fds[nfds].revents = 0;
+        map_idx[nfds]     = i;
+        nfds++;
+    }
+    bg_mutex_unlock(&drv->slab_mu);
+
+    int tmo = (timeout_ms < 0) ? -1 : (timeout_ms > 60000 ? 60000 : (int)timeout_ms);
+    int n = WSAPoll(fds, nfds, tmo);
+    if (n <= 0) return 0;
+
+    int64_t woken = 0;
+    if (fds[0].revents & (POLLRDNORM | POLLERR | POLLHUP)) {
+        char drain[64];
+        while (recv(drv->wake_pair[0], drain, sizeof(drain), 0) > 0) {}
+        atomic_store_explicit(&drv->wake_pending, false, memory_order_release);
+    }
+
+    for (ULONG k = 1; k < nfds; k++) {
+        SHORT rev = fds[k].revents;
+        if (rev == 0) continue;
+        bg_win_io_reg_t *r = &drv->regs[map_idx[k]];
+        uint32_t add = 0;
+        if (rev & POLLRDNORM) add |= (uint32_t)BAGUIO_IO_READABLE;
+        if (rev & POLLWRNORM) add |= (uint32_t)BAGUIO_IO_WRITABLE;
+        if (rev & POLLHUP)    add |= (uint32_t)(BAGUIO_IO_READABLE | BAGUIO_IO_READ_CLOSED);
+        if (rev & POLLERR)    add |= (uint32_t)(BAGUIO_IO_READABLE | BAGUIO_IO_WRITABLE | BAGUIO_IO_ERROR);
+
+        bg_waker_list_t rw_list, ww_list;
+        bg_waker_list_init(&rw_list);
+        bg_waker_list_init(&ww_list);
+        bg_mutex_lock(&r->mu);
+        if (r->open) {
+            uint64_t cur = atomic_load_explicit(&r->state, memory_order_acquire);
+            while (!atomic_compare_exchange_weak_explicit(&r->state, &cur, win_state_bump(cur, add),
+                                                          memory_order_acq_rel, memory_order_acquire)) {}
+            if (add & (BAGUIO_IO_READABLE | BAGUIO_IO_READ_CLOSED | BAGUIO_IO_ERROR)) {
+                rw_list = r->read_wakers;
+                bg_waker_list_init(&r->read_wakers);
+            }
+            if (add & (BAGUIO_IO_WRITABLE | BAGUIO_IO_WRITE_CLOSED | BAGUIO_IO_ERROR)) {
+                ww_list = r->write_wakers;
+                bg_waker_list_init(&r->write_wakers);
+            }
+        }
+        bg_mutex_unlock(&r->mu);
+
+        if (rw_list.head) {
+            bg_wake_list(drv->wake_rt_handle, from_worker, &rw_list, BAGUIO_WAKE_READY);
+            woken++;
+        }
+        if (ww_list.head) {
+            bg_wake_list(drv->wake_rt_handle, from_worker, &ww_list, BAGUIO_WAKE_READY);
+            woken++;
+        }
+    }
+    return woken;
+}
+
+int64_t bg_io_driver_active_count(struct bg_io_driver *drv) {
+    return drv ? atomic_load_explicit(&drv->active_count, memory_order_acquire) : 0;
+}
+int64_t baguio_io_active_count(uint64_t drv_handle) {
+    return bg_io_driver_active_count((struct bg_io_driver *)(uintptr_t)drv_handle);
+}
+int64_t baguio_io_readiness(uint64_t d, uint64_t i) {
+    struct bg_io_driver *drv = (struct bg_io_driver *)(uintptr_t)d;
+    bg_win_io_reg_t *r = win_get_reg(drv, i);
+    if (!r) return BAGUIO_IO_ERR;
+    return (int64_t)win_state_bits(atomic_load_explicit(&r->state, memory_order_acquire));
+}
+
+static bool win_reg_task(uint64_t d, uint64_t id, uint64_t tid, bool is_w) {
+    struct bg_io_driver *drv = (struct bg_io_driver *)(uintptr_t)d;
+    bg_win_io_reg_t *r = win_get_reg(drv, id);
+    if (!r) return false;
+    uint32_t mask = is_w ? (uint32_t)(BAGUIO_IO_WRITABLE | BAGUIO_IO_WRITE_CLOSED | BAGUIO_IO_ERROR)
+                         : (uint32_t)(BAGUIO_IO_READABLE | BAGUIO_IO_READ_CLOSED | BAGUIO_IO_ERROR);
+    bg_mutex_lock(&r->mu);
+    if (!r->open || (win_state_bits(atomic_load_explicit(&r->state, memory_order_acquire)) & mask)) {
+        bg_mutex_unlock(&r->mu);
+        return false;
+    }
+    bg_waker_list_push_task(is_w ? &r->write_wakers : &r->read_wakers, tid, 0);
+    bg_task_set_wait(drv->wake_rt_handle, tid,
+                     is_w ? BAGUIO_WAIT_IO_WRITABLE : BAGUIO_WAIT_IO_READABLE, id);
+    bg_mutex_unlock(&r->mu);
+    bg_io_driver_wake(drv);
+    return true;
+}
+
+bool baguio_io_register_readable_waker(uint64_t d, uint64_t i, uint64_t t) { return win_reg_task(d, i, t, false); }
+bool baguio_io_register_writable_waker(uint64_t d, uint64_t i, uint64_t t) { return win_reg_task(d, i, t, true); }
+
+static int64_t win_reg_coro(uint64_t d, uint64_t id, uint64_t c, int64_t w, int64_t s, bool is_w) {
+    struct bg_io_driver *drv = (struct bg_io_driver *)(uintptr_t)d;
+    bg_win_io_reg_t *r = win_get_reg(drv, id);
+    if (!r) return BAGUIO_CORO_WAIT_CLOSED;
+    uint32_t mask = is_w ? (uint32_t)(BAGUIO_IO_WRITABLE | BAGUIO_IO_WRITE_CLOSED | BAGUIO_IO_ERROR)
+                         : (uint32_t)(BAGUIO_IO_READABLE | BAGUIO_IO_READ_CLOSED | BAGUIO_IO_ERROR);
+    bg_mutex_lock(&r->mu);
+    if (!r->open) { bg_mutex_unlock(&r->mu); return BAGUIO_CORO_WAIT_CLOSED; }
+    uint32_t bits = win_state_bits(atomic_load_explicit(&r->state, memory_order_acquire));
+    if (bits & mask) { bg_mutex_unlock(&r->mu); return BAGUIO_CORO_WAIT_READY; }
+    bg_waker_list_push_coro(is_w ? &r->write_wakers : &r->read_wakers, c, w, s, 0);
+    bg_mutex_unlock(&r->mu);
+    bg_io_driver_wake(drv);
+    return BAGUIO_CORO_WAIT_PARKED;
+}
+
+int64_t baguio_io_register_readable_coro_waker(uint64_t d, uint64_t i, uint64_t c, int64_t w, int64_t s) { return win_reg_coro(d, i, c, w, s, false); }
+int64_t baguio_io_register_writable_coro_waker(uint64_t d, uint64_t i, uint64_t c, int64_t w, int64_t s) { return win_reg_coro(d, i, c, w, s, true); }
+
+static int64_t win_reg_sel(uint64_t d, uint64_t id, struct bg_select_set *sel, int64_t b, bool is_w) {
+    struct bg_io_driver *drv = (struct bg_io_driver *)(uintptr_t)d;
+    bg_win_io_reg_t *r = win_get_reg(drv, id);
+    if (!r) return bg_select_try_claim(sel, b, BAGUIO_WAKE_CLOSED) ? 1 : -1;
+    uint32_t mask = is_w ? (uint32_t)(BAGUIO_IO_WRITABLE | BAGUIO_IO_WRITE_CLOSED | BAGUIO_IO_ERROR)
+                         : (uint32_t)(BAGUIO_IO_READABLE | BAGUIO_IO_READ_CLOSED | BAGUIO_IO_ERROR);
+    bg_mutex_lock(&r->mu);
+    if (!r->open) {
+        bg_mutex_unlock(&r->mu);
+        return bg_select_try_claim(sel, b, BAGUIO_WAKE_CLOSED) ? 1 : -1;
+    }
+    if (win_state_bits(atomic_load_explicit(&r->state, memory_order_acquire)) & mask) {
+        bg_mutex_unlock(&r->mu);
+        return bg_select_try_claim(sel, b, BAGUIO_WAKE_READY) ? 1 : -1;
+    }
+    bg_select_ref(sel);
+    bg_waker_list_push_select(is_w ? &r->write_wakers : &r->read_wakers, sel, b, 0);
+    bg_mutex_unlock(&r->mu);
+    bg_io_driver_wake(drv);
+    return 0;
+}
+
+int64_t bg_io_register_readable_select(uint64_t d, uint64_t i, struct bg_select_set *sel, int64_t b) { return win_reg_sel(d, i, sel, b, false); }
+int64_t bg_io_register_writable_select(uint64_t d, uint64_t i, struct bg_select_set *sel, int64_t b) { return win_reg_sel(d, i, sel, b, true); }
+
+int64_t bg_io_raw_read(uint64_t d, uint64_t i, uint8_t *dst, size_t w) {
+    struct bg_io_driver *drv = (struct bg_io_driver *)(uintptr_t)d;
+    bg_win_io_reg_t *r = win_get_reg(drv, i);
+    if (!r || !r->open || r->sock == INVALID_SOCKET) return BAGUIO_IO_ERR;
+    uint64_t before = atomic_load_explicit(&r->state, memory_order_acquire);
+    int n = recv(r->sock, (char *)dst, (int)w, 0);
+    if (n > 0) return (int64_t)n;
+    if (n == 0) {
+        atomic_fetch_or_explicit(&r->state, (uint64_t)BAGUIO_IO_READ_CLOSED, memory_order_acq_rel);
+        return 0;
+    }
+    if (WSAGetLastError() == WSAEWOULDBLOCK) {
+        win_clear_ready(r, before, (uint32_t)BAGUIO_IO_READABLE);
+        return BAGUIO_IO_WOULD_BLOCK;
+    }
+    return BAGUIO_IO_ERR;
+}
+static inline int64_t io_raw_read(uint64_t d, uint64_t i, uint8_t *dst, size_t w) {
+    return bg_io_raw_read(d, i, dst, w);
+}
+
+static int64_t io_raw_write(uint64_t d, uint64_t i, const uint8_t *src, size_t len) {
+    struct bg_io_driver *drv = (struct bg_io_driver *)(uintptr_t)d;
+    bg_win_io_reg_t *r = win_get_reg(drv, i);
+    if (!r || !r->open || r->sock == INVALID_SOCKET) return BAGUIO_IO_ERR;
+    if (len == 0) return 0;
+    uint64_t before = atomic_load_explicit(&r->state, memory_order_acquire);
+    int n = send(r->sock, (const char *)src, (int)len, 0);
+    if (n >= 0) return (int64_t)n;
+    if (WSAGetLastError() == WSAEWOULDBLOCK) {
+        win_clear_ready(r, before, (uint32_t)BAGUIO_IO_WRITABLE);
+        return BAGUIO_IO_WOULD_BLOCK;
+    }
+    return BAGUIO_IO_ERR;
+}
+
+int64_t baguio_io_try_read(uint64_t d, uint64_t i, gs_rref o, int64_t m) {
+    if (m <= 0) return 0;
+    size_t want = (size_t)(m > 65536 ? 65536 : m);
+    uint8_t buf[16384];
+    uint8_t *p = (want <= sizeof(buf)) ? buf : (uint8_t *)malloc(want);
+    if (!p) abort();
+    int64_t n = bg_io_raw_read(d, i, p, want);
+    if (n > 0) gs_bld_append(o, p, n);
+    if (p != buf) free(p);
+    return n;
+}
+
+int64_t baguio_io_try_write(uint64_t d, uint64_t i, baguio_bytes_t b) {
+    if (!b.data || b.len <= 0) return 0;
+    return io_raw_write(d, i, b.data, (size_t)b.len);
+}
+
+bool baguio_io_shutdown_write(uint64_t d, uint64_t i) {
+    struct bg_io_driver *drv = (struct bg_io_driver *)(uintptr_t)d;
+    bg_win_io_reg_t *r = win_get_reg(drv, i);
+    if (!r || !r->open || r->sock == INVALID_SOCKET) return false;
+    return shutdown(r->sock, SD_SEND) == 0;
+}
+
+void baguio_io_close(uint64_t d, uint64_t i) {
+    struct bg_io_driver *drv = (struct bg_io_driver *)(uintptr_t)d;
+    bg_win_io_reg_t *r = win_get_reg(drv, i);
+    if (!r) return;
+    bg_waker_list_t rw, ww;
+    bg_waker_list_init(&rw);
+    bg_waker_list_init(&ww);
+    bg_mutex_lock(&r->mu);
+    if (r->open) {
+        r->open = false;
+        if (r->sock != INVALID_SOCKET) {
+            closesocket(r->sock);
+            r->sock = INVALID_SOCKET;
+        }
+        uint32_t g = atomic_load_explicit(&r->gen, memory_order_relaxed) + 1u;
+        if (g == 0) g = 1u;
+        atomic_store_explicit(&r->gen, g, memory_order_release);
+        rw = r->read_wakers;  bg_waker_list_init(&r->read_wakers);
+        ww = r->write_wakers; bg_waker_list_init(&r->write_wakers);
+        atomic_fetch_sub_explicit(&drv->active_count, 1, memory_order_relaxed);
+    }
+    bg_mutex_unlock(&r->mu);
+    bg_wake_list(drv->wake_rt_handle, -1, &rw, BAGUIO_WAKE_CLOSED);
+    bg_wake_list(drv->wake_rt_handle, -1, &ww, BAGUIO_WAKE_CLOSED);
+}
+
+static bool win_parse_ipv4(baguio_bytes_t addr, int64_t port, struct sockaddr_in *out) {
+    char ip[64];
+    size_t len = (addr.data && addr.len > 0) ? (size_t)addr.len : 0u;
+    if (len >= sizeof(ip)) return false;
+    if (len == 0u) {
+        strcpy(ip, "127.0.0.1");
+    } else {
+        memcpy(ip, addr.data, len);
+        ip[len] = '\0';
+    }
+    memset(out, 0, sizeof(*out));
+    out->sin_family = AF_INET;
+    out->sin_port   = htons((u_short)port);
+    return inet_pton(AF_INET, ip, &out->sin_addr) == 1;
+}
+
+uint64_t baguio_tcp_bind(uint64_t d, baguio_bytes_t a, int64_t p, int64_t bl) {
+    struct bg_io_driver *drv = (struct bg_io_driver *)(uintptr_t)d;
+    struct sockaddr_in sa;
+    if (!drv || !win_parse_ipv4(a, p, &sa)) return 0;
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return 0;
+    BOOL one = TRUE;
+    (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
+    if (bind(s, (struct sockaddr *)&sa, sizeof(sa)) != 0 ||
+        listen(s, bl > 0 ? (int)bl : 128) != 0) {
+        closesocket(s);
+        return 0;
+    }
+    uint64_t id = win_register_socket(drv, s, BG_IO_INTEREST_READ, 0u);
+    if (id == 0) closesocket(s);
+    return id;
+}
+
+int64_t baguio_tcp_local_port(uint64_t d, uint64_t i) {
+    struct bg_io_driver *drv = (struct bg_io_driver *)(uintptr_t)d;
+    bg_win_io_reg_t *r = win_get_reg(drv, i);
+    if (!r || !r->open) return -1;
+    struct sockaddr_in sa;
+    int len = (int)sizeof(sa);
+    if (getsockname(r->sock, (struct sockaddr *)&sa, &len) != 0) return -1;
+    return (int64_t)ntohs(sa.sin_port);
+}
+
+int64_t baguio_tcp_peer_port(uint64_t d, uint64_t i) {
+    struct bg_io_driver *drv = (struct bg_io_driver *)(uintptr_t)d;
+    bg_win_io_reg_t *r = win_get_reg(drv, i);
+    if (!r || !r->open) return -1;
+    struct sockaddr_in sa;
+    int len = (int)sizeof(sa);
+    if (getpeername(r->sock, (struct sockaddr *)&sa, &len) != 0) return -1;
+    return (int64_t)ntohs(sa.sin_port);
+}
+
+int64_t baguio_tcp_try_accept(uint64_t d, uint64_t l, uint64_t *o) {
+    struct bg_io_driver *drv = (struct bg_io_driver *)(uintptr_t)d;
+    bg_win_io_reg_t *r = win_get_reg(drv, l);
+    if (!r || !r->open) return BAGUIO_IO_ERR;
+    uint64_t before = atomic_load_explicit(&r->state, memory_order_acquire);
+    SOCKET cli = accept(r->sock, NULL, NULL);
+    if (cli == INVALID_SOCKET) {
+        if (WSAGetLastError() == WSAEWOULDBLOCK) {
+            win_clear_ready(r, before, (uint32_t)BAGUIO_IO_READABLE);
+            return BAGUIO_IO_WOULD_BLOCK;
+        }
+        return BAGUIO_IO_ERR;
+    }
+    uint64_t cid = win_register_socket(drv, cli, BG_IO_INTEREST_BOTH, (uint32_t)BAGUIO_IO_WRITABLE);
+    if (cid == 0) { closesocket(cli); return BAGUIO_IO_ERR; }
+    if (o) *o = cid;
+    return 0;
+}
+
+uint64_t baguio_tcp_connect(uint64_t d, baguio_bytes_t a, int64_t p, int64_t *s_out) {
+    if (s_out) *s_out = -1;
+    struct bg_io_driver *drv = (struct bg_io_driver *)(uintptr_t)d;
+    struct sockaddr_in sa;
+    if (!drv || !win_parse_ipv4(a, p, &sa)) return 0;
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return 0;
+    (void)bg_win_set_nonblock(s);
+    int rc = connect(s, (struct sockaddr *)&sa, sizeof(sa));
+    uint32_t init = 0u;
+    int64_t st = -1;
+    if (rc == 0) {
+        init = (uint32_t)(BAGUIO_IO_READABLE | BAGUIO_IO_WRITABLE);
+        st   = 1;
+    } else if (WSAGetLastError() == WSAEWOULDBLOCK || WSAGetLastError() == WSAEINPROGRESS) {
+        st   = 0;
+    } else {
+        closesocket(s);
+        return 0;
+    }
+    uint64_t id = win_register_socket(drv, s, BG_IO_INTEREST_BOTH, init);
+    if (id == 0) { closesocket(s); return 0; }
+    if (s_out) *s_out = st;
+    return id;
+}
+
+int64_t baguio_tcp_finish_connect(uint64_t d, uint64_t i) {
+    struct bg_io_driver *drv = (struct bg_io_driver *)(uintptr_t)d;
+    bg_win_io_reg_t *r = win_get_reg(drv, i);
+    if (!r || !r->open) return -1;
+    int err = 0;
+    int len = (int)sizeof(err);
+    if (getsockopt(r->sock, SOL_SOCKET, SO_ERROR, (char *)&err, &len) != 0) return -1;
+    return (err == 0) ? 1 : -1;
+}
+
+bool baguio_tcp_set_nodelay(uint64_t d, uint64_t i, bool e) {
+    struct bg_io_driver *drv = (struct bg_io_driver *)(uintptr_t)d;
+    bg_win_io_reg_t *r = win_get_reg(drv, i);
+    if (!r || !r->open) return false;
+    BOOL v = e ? TRUE : FALSE;
+    return setsockopt(r->sock, IPPROTO_TCP, TCP_NODELAY, (const char *)&v, sizeof(v)) == 0;
+}
+
+uint64_t baguio_udp_bind(uint64_t d, baguio_bytes_t a, int64_t p) {
+    struct bg_io_driver *drv = (struct bg_io_driver *)(uintptr_t)d;
+    struct sockaddr_in sa;
+    if (!drv || !win_parse_ipv4(a, p, &sa)) return 0;
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) return 0;
+    if (bind(s, (struct sockaddr *)&sa, sizeof(sa)) != 0) { closesocket(s); return 0; }
+    uint64_t id = win_register_socket(drv, s, BG_IO_INTEREST_BOTH, (uint32_t)BAGUIO_IO_WRITABLE);
+    if (id == 0) closesocket(s);
+    return id;
+}
+
+int64_t baguio_udp_local_port(uint64_t d, uint64_t i) { return baguio_tcp_local_port(d, i); }
+
+int64_t baguio_udp_try_send_to(uint64_t d, uint64_t i, baguio_bytes_t b, baguio_bytes_t a, int64_t p) {
+    struct bg_io_driver *drv = (struct bg_io_driver *)(uintptr_t)d;
+    bg_win_io_reg_t *r = win_get_reg(drv, i);
+    struct sockaddr_in sa;
+    if (!r || !r->open || !win_parse_ipv4(a, p, &sa)) return BAGUIO_IO_ERR;
+    uint64_t before = atomic_load_explicit(&r->state, memory_order_acquire);
+    int n = sendto(r->sock, (const char *)b.data, (int)b.len, 0, (struct sockaddr *)&sa, sizeof(sa));
+    if (n >= 0) return (int64_t)n;
+    if (WSAGetLastError() == WSAEWOULDBLOCK) {
+        win_clear_ready(r, before, (uint32_t)BAGUIO_IO_WRITABLE);
+        return BAGUIO_IO_WOULD_BLOCK;
+    }
+    return BAGUIO_IO_ERR;
+}
+
+int64_t baguio_udp_try_recv_from(uint64_t d, uint64_t i, gs_rref o, int64_t m, gs_rref pa, int64_t *pp) {
+    struct bg_io_driver *drv = (struct bg_io_driver *)(uintptr_t)d;
+    bg_win_io_reg_t *r = win_get_reg(drv, i);
+    if (!r || !r->open || m <= 0) return BAGUIO_IO_ERR;
+    size_t want = (size_t)(m > 65536 ? 65536 : m);
+    uint8_t *buf = (uint8_t *)malloc(want);
+    if (!buf) abort();
+    struct sockaddr_in sa;
+    int slen = (int)sizeof(sa);
+    uint64_t before = atomic_load_explicit(&r->state, memory_order_acquire);
+    int n = recvfrom(r->sock, (char *)buf, (int)want, 0, (struct sockaddr *)&sa, &slen);
+    int64_t res;
+    if (n >= 0) {
+        if (n > 0) gs_bld_append(o, buf, (int64_t)n);
+        char ip[64];
+        if (inet_ntop(AF_INET, &sa.sin_addr, ip, sizeof(ip))) {
+            gs_bld_append(pa, (const uint8_t *)ip, (int64_t)strlen(ip));
+        }
+        if (pp) *pp = (int64_t)ntohs(sa.sin_port);
+        res = (int64_t)n;
+    } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+        win_clear_ready(r, before, (uint32_t)BAGUIO_IO_READABLE);
+        res = BAGUIO_IO_WOULD_BLOCK;
+    } else {
+        res = BAGUIO_IO_ERR;
+    }
+    free(buf);
+    return res;
+}
+
+bool baguio_udp_join_multicast_v4(uint64_t d, uint64_t i, baguio_bytes_t m, baguio_bytes_t f) {
+    struct bg_io_driver *drv = (struct bg_io_driver *)(uintptr_t)d;
+    bg_win_io_reg_t *r = win_get_reg(drv, i);
+    struct sockaddr_in msa, isa;
+    if (!r || !r->open || !win_parse_ipv4(m, 0, &msa) || !win_parse_ipv4(f, 0, &isa)) return false;
+    struct ip_mreq mr;
+    mr.imr_multiaddr = msa.sin_addr;
+    mr.imr_interface = isa.sin_addr;
+    return setsockopt(r->sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *)&mr, sizeof(mr)) == 0;
+}
+
 uint64_t baguio_unix_bind(uint64_t d, baguio_bytes_t p, int64_t bl) { (void)d;(void)p;(void)bl; return 0; }
-int64_t baguio_unix_try_accept(uint64_t d, uint64_t l, uint64_t *o) { (void)d;(void)l;(void)o; return BAGUIO_IO_ERR; }
+int64_t  baguio_unix_try_accept(uint64_t d, uint64_t l, uint64_t *o) { (void)d;(void)l;(void)o; return BAGUIO_IO_ERR; }
 uint64_t baguio_unix_connect(uint64_t d, baguio_bytes_t p, int64_t *s) { (void)d;(void)p;(void)s; return 0; }
-static int64_t io_raw_read(uint64_t d, uint64_t i, uint8_t *dst, size_t w) { (void)d;(void)i;(void)dst;(void)w; return BAGUIO_IO_ERR; }
-static int64_t io_raw_write(uint64_t d, uint64_t i, const uint8_t *src, size_t l) { (void)d;(void)i;(void)src;(void)l; return BAGUIO_IO_ERR; }
 
 #endif
 

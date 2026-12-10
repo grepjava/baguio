@@ -2,13 +2,13 @@
 
 A Tokio-inspired multi-threaded work-stealing async runtime and scheduler for [The Goose Programming Language](https://github.com/aardappel/goose).
 
-`baguio` pairs a lock-free C11 work-stealing scheduler core (compiled seamlessly via Goose's package build sidecar [`baguio.build`](baguio.build)) with idiomatic Goose APIs for structured tasks, cooperative `coro fn` coroutines, monotonic timers, and task-aware synchronization primitives.
+`baguio` pairs a lock-free C11 runtime engine (compiled seamlessly via Goose's package build sidecar [`baguio.build`](baguio.build)) with idiomatic Goose APIs for structured tasks, cooperative `coro fn` coroutines, an $O(1)$ hierarchical timing wheel, a full async synchronization suite, multi-branch `Select`/`JoinAll` combinators, an edge-triggered I/O reactor (`epoll` / `kqueue` / Winsock2 `WSAPoll`), async filesystem/subprocess/signal integrations, and deep runtime telemetry with live task dumps.
 
 ---
 
 ## Architecture
 
-`baguio` closely follows the design of Tokio's multi-threaded work-stealing runtime:
+`baguio` closely mirrors the architecture of Tokio's multi-threaded runtime:
 
 ```
                          External Spawns (main / other threads)
@@ -34,31 +34,52 @@ A Tokio-inspired multi-threaded work-stealing async runtime and scheduler for [T
                   └────────┬───────────┘     └──────────┬─────────┘
                            │                            │
                            ▼                            ▼
-             ┌────────────────────────────────────────────────────┐
-             │  Idle / Searching Coordinator & Min-Heap Timers    │
-             │  • Searching throttle: <= max(1, workers / 2)      │
-             │  • Cascade unpark when last searcher finds work    │
-             │  • Dekker seq_cst pre-park check (no lost wakeups) │
-             │  • Monotonic CLOCK_MONOTONIC timed worker parking  │
-             └────────────────────────────────────────────────────┘
+        ┌────────────────────────────────────────────────────────────────┐
+        │   Integrated Drivers & Idle / Searching / Parking Coordinator  │
+        │  • 6-level O(1) hashed timing wheel + mock/paused clock        │
+        │  • Driver-lease I/O reactor (epoll / kqueue / Winsock2 WSAPoll)│
+        │  • Dynamic blocking thread pool (spawn_blocking/block_in_place)│
+        │  • Generation-tagged slab with per-worker lock-free freelists  │
+        │  • Per-worker poll-duration histograms & live task dump        │
+        └────────────────────────────────────────────────────────────────┘
 ```
 
-### Key Scheduler Mechanics
+### Core Engine Highlights
 
 | Component | Design |
 |---|---|
-| **Per-worker local deque** | 256-slot lock-free ring buffer with Tokio's 2-phase atomic `head` (`[steal:32 \| real:32]`) and `tail:32`. |
-| **Work stealing** | Randomized xorshift64\* victim selection, two steal passes, lock-free **half-batch stealing** (`ceil(len / 2)` tasks transferred in one CAS). |
-| **Batch overflow** | When a worker's 256-slot local deque fills, half (`128` tasks) plus the incoming task are moved to the global injection queue in a single batch. |
-| **Per-worker LIFO slot** | Hot cache-locality fast path for newly spawned/woken tasks, capped at `max_lifo_polls = 31` consecutive polls to prevent starvation. |
-| **Global fairness** | Every `global_queue_interval = 61` ticks, workers poll the global injection queue and fire due timers before local queues. |
-| **Idle / Searching / Parking** | Packed atomic `idle_state`, searching-worker cap (`<= max(1, num_workers / 2)`), cascade unparking, LIFO parked-worker stack, and Dekker `seq_cst` pre-park verification. |
-| **Cooperative budgeting** | Each task poll receives a `coop_budget` (default `128`) decremented via `baguio::consume_budget(ctx)` so tight loops yield cleanly. |
-| **Task state machine** | Atomic `RUNNING \| NOTIFIED \| COMPLETE \| CANCELLED` bitflags with worker-private settle tracking prevent lost wakeups and ABA races. |
-| **Segmented task slab** | 1024-slot chunks (up to 4096 chunks) with 128-byte small-buffer optimization (SBO) for typed payloads/results and a zero-serialization raw `i64` fast path. |
-| **Timer wheel** | Integrated min-heap timer driver using `CLOCK_MONOTONIC` driving timed worker parking with sub-millisecond wakeup precision. |
-| **Sync primitives** | Task-aware `Oneshot`, bounded MPMC/MPSC `Channel`, `Notify`, `Semaphore`, and `Barrier` with both async waker registration and blocking operations. |
-| **Coroutine runtime** | `CoroRuntime` runs native Goose `coro fn` frames across OS worker threads with LIFO slots, cooperative half-batch offloading/stealing, local timers, and async wait events. |
+| **Per-worker local deque** | 256-slot lock-free ring buffer with 2-phase atomic `head` (`[steal:32 \| real:32]`) and `tail:32`. |
+| **Work stealing & overflow** | Randomized xorshift64\* victim selection, half-batch lock-free stealing, and 128-task batch overflow to the global queue. |
+| **LIFO slot & global fairness** | Per-worker LIFO cache-locality fast path capped at `31` consecutive polls; global injection queue checked every `61` ticks. |
+| **ABA-safe task slab recycling** | 1024-slot segmented chunks with 32-bit generation tags, 2-bit refcounts (`REF_SCHEDULER \| REF_JOIN_HANDLE`), per-worker lock-free freelists, and 128-byte SBO buffers. |
+| **Structured task lifecycle** | `current_thread` executor (`block_on` / `run_until_idle`), `shutdown_timeout`, hierarchical `CancellationToken`, `JoinSet`, and `TaskTracker`. |
+| **Dynamic blocking pool** | On-demand OS thread pool (`max_blocking_threads = 512`, `keep_alive_ms = 10000`) for `spawn_blocking`, native C blocking jobs, and `block_in_place`. |
+| **6-level hierarchical timing wheel** | $O(1)$ insert/cancel/fire across 6 levels of 64 slots with 64-bit occupancy bitmasks, `Interval` (`Burst`/`Delay`/`Skip`), `timeout`, and deterministic mock clock (`pause` / `advance` / `resume`). |
+| **Async sync & select** | `Oneshot`, bounded `Channel`, `UnboundedChannel`, `Notify`, `Semaphore`, `Barrier`, fair FIFO `Mutex` & `RwLock`, `Watch`, `Broadcast`, multi-branch `Select` (up to 16 heterogeneous branches, fair or biased), and `JoinAll` / `TryJoinAll`. |
+| **Edge-triggered I/O reactor** | Driver-lease worker parking on `epoll` (Linux), `kqueue` (macOS/BSD), and `WSAPoll` (Windows) supporting `TcpListener`/`TcpStream`, `UdpSocket` (incl. IPv4 multicast), `UnixListener`/`UnixStream`, `BufReader`, `BufWriter`, and `IoCopier`. |
+| **Async OS integrations** | Offloaded `fs` (`read`/`write`/`copy`/`rename`/`metadata`/`read_dir`/`File`), non-blocking `process` (`Command`/`Child` with piped stdio, `pidfd_open`/`SIGCHLD` exit wake, `kill_on_drop`), and async-signal-safe `signal` (`ctrl_c`, `signal_unix`). |
+| **Deep telemetry & task dump** | Per-worker `busy_duration_ns`, lock-free 12-bucket logarithmic poll-duration histogram (`<=10us` .. `>50ms`, `p50`/`p95`/`p99`), `active_timers`, `global_queue_depth`, and live `dump_tasks` / `dump_tasks_text` deadlock inspector. |
+| **Event-driven `CoroRuntime`** | Native Goose `coro fn` work-stealing executor with zero-polling wakers across timers, sync, I/O, processes, signals, and `Select`. |
+
+---
+
+## Tokio Feature Parity Matrix
+
+| Tokio Module / Feature | baguio Module | Status |
+|---|---|---|
+| `tokio::runtime` (multi-threaded work-stealing + `current_thread` + `block_on`) | [`runtime.goose`](runtime.goose) | **Complete** |
+| `tokio::task` (`JoinHandle`, `cancel`, `JoinSet`, `TaskTracker`, `spawn_blocking`, `block_in_place`) | [`task.goose`](task.goose), [`blocking.goose`](blocking.goose) | **Complete** |
+| `tokio_util::sync::CancellationToken` (hierarchical child tokens) | [`task.goose`](task.goose) | **Complete** |
+| `tokio::time` (6-level $O(1)$ wheel, `Sleep`, `Interval`, `timeout`, paused mock clock) | [`time.goose`](time.goose) | **Complete** |
+| `tokio::sync` (`oneshot`, bounded & unbounded `mpsc`, `Notify`, `Semaphore`, `Barrier`, `Mutex`, `RwLock`, `watch`, `broadcast`) | [`sync.goose`](sync.goose) | **Complete** |
+| `tokio::select!` & `join!` / `try_join!` (fair/biased heterogeneous racing) | [`select.goose`](select.goose) | **Complete** |
+| `tokio::net` (`TcpListener`, `TcpStream`, `UdpSocket`, `UnixListener`, `UnixStream`) | [`net.goose`](net.goose) | **Complete** |
+| `tokio::io` (`BufReader`, `BufWriter`, `read_line`, `read_exact`, `copy`) | [`io.goose`](io.goose) | **Complete** |
+| `tokio::fs` (one-shot file/dir ops + handle-based `File` with `seek`/`sync`) | [`fs.goose`](fs.goose) | **Complete** |
+| `tokio::process` (`Command`, `Child`, piped stdio, `pidfd_open`/`SIGCHLD`, `kill_on_drop`) | [`process.goose`](process.goose) | **Complete** |
+| `tokio::signal` (`ctrl_c`, `signal_unix` self-pipe fan-out) | [`signal.goose`](signal.goose) | **Complete** |
+| `tokio::runtime::RuntimeMetrics` & `Handle::dump` (histograms + live task dump) | [`metrics.goose`](metrics.goose) | **Complete** |
+| Cross-platform OS support (Linux `epoll`, macOS/BSD `kqueue`, Windows `SRWLOCK`/`WSAPoll`) | [`src/baguio_os_win.h`](src/baguio_os_win.h), [`src/baguio_io.c`](src/baguio_io.c) | **Complete** |
 
 ---
 
@@ -66,23 +87,59 @@ A Tokio-inspired multi-threaded work-stealing async runtime and scheduler for [T
 
 ```
 baguio/
-├── baguio.build                 # Goose package sidecar (compiles src/baguio.c with -O2 -std=c11)
-├── baguio.goose                 # Package entry module
-├── runtime.goose                # Runtime, Config, WorkerContext, JoinHandle, Metrics, worker loops
-├── time.goose                   # Monotonic clock & timer driver API
-├── sync.goose                   # Oneshot, Channel, Notify, Semaphore, Barrier
-├── coro.goose                   # Multi-threaded work-stealing executor for Goose `coro fn`
-├── include/baguio.h             # C11 FFI header
-├── src/baguio.c                 # Lock-free work-stealing engine, timers, sync, coro coordinator
-├── test/                        # Automated test suite (6 test suites + run_tests.sh)
-└── examples/                    # Quickstart, work-stealing demo, coro runtime, pipeline, benchmark
+├── baguio.build                 # Goose package sidecar (compiles all 10 C11 modules; pthread / ws2_32)
+├── baguio.goose                 # Package entry module re-exporting all Goose modules
+├── runtime.goose                # Runtime, Config, WorkerContext, JoinHandle, Metrics, block_on
+├── task.goose                   # CancellationToken, JoinSet, TaskTracker
+├── blocking.goose               # spawn_blocking, block_in_place, dynamic blocking pool
+├── time.goose                   # O(1) timing wheel, Interval, timeout, mock clock
+├── sync.goose                   # Oneshot, Channel, UnboundedChannel, Notify, Semaphore, Barrier, Mutex, RwLock, Watch, Broadcast
+├── select.goose                 # Multi-branch Select (16 branches) & JoinAll / TryJoinAll
+├── net.goose                    # TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream
+├── io.goose                     # BufReader, BufWriter, IoCopier
+├── fs.goose                     # Async filesystem & File handle API
+├── process.goose                # Async Command & Child subprocess API
+├── signal.goose                 # Async OS signal streams (ctrl_c, signal_unix)
+├── metrics.goose                # PollHistogram, TaskDumpEntry, dump_tasks, dump_tasks_text
+├── coro.goose                   # Event-driven work-stealing CoroRuntime for Goose `coro fn`
+├── include/baguio.h             # Public C11 FFI header
+├── src/
+│   ├── baguio_internal.h        # Shared C11 primitives, SBO buffers, waker lists, slab types
+│   ├── baguio_os_win.h          # Windows SRWLOCK, CONDITION_VARIABLE, QPC, Winsock2 helpers
+│   ├── baguio.c                 # Work-stealing scheduler, task slab, telemetry, histograms, task dump
+│   ├── baguio_task.c            # CancellationToken, JoinSet, TaskTracker
+│   ├── baguio_blocking.c        # Dynamic blocking thread pool & block_in_place
+│   ├── baguio_timer.c           # 6-level hierarchical hashed timing wheel & mock clock
+│   ├── baguio_sync.c            # Sync primitives & event-driven coroutine coordinator
+│   ├── baguio_select.c          # Lock-free multi-branch Select engine
+│   ├── baguio_io.c              # epoll / kqueue / WSAPoll reactor & buffered I/O
+│   ├── baguio_fs.c              # Offloaded async filesystem operations
+│   ├── baguio_process.c         # Async subprocesses (pidfd_open / SIGCHLD / CreateProcessA)
+│   └── baguio_signal.c          # Async OS signals (self-pipe / ConsoleCtrlHandler)
+├── test/                        # 20 automated test suites + run_tests.sh + run_sanitizers.sh
+└── examples/                    # quickstart, work_stealing_demo, coro_runtime, pipeline, benchmark, echo_server, http_server, http_bench
 ```
+
+---
+
+## Measured Benchmarks
+
+Measured on Linux x86_64 (`gcc 16.2.1 -O2`, Goose `v2026.6`, loopback TCP) via [`examples/http_bench.goose`](examples/http_bench.goose) and [`test/test_slab_recycle.goose`](test/test_slab_recycle.goose):
+
+| Benchmark | Measured Result | Notes |
+|---|---|---|
+| **Raw task spawn (1 worker)** | **2.06M tasks/sec** | 100k tasks in 48 ms (`p50 = 5.0 µs`, `p99 = 9.9 µs`) |
+| **Raw task spawn (4 workers, work-stealing)** | **3.25M tasks/sec** | 100k tasks in 30 ms (`29,790` stolen tasks, bounded slab) |
+| **10M+ recycled tasks memory stability** | **10.1M tasks / 4 MB RSS** | 1.74 s total, `2,501` peak slab slots, zero memory growth |
+| **Bounded channel ping-pong (2 workers)** | **403k round-trips/sec** | `2.48 µs` average round-trip latency across 20k hops |
+| **6-level timing wheel churn** | **29.3M ops/sec** | 50k insert + cancel pairs in 3.4 ms |
+| **HTTP/1.1 Keep-Alive RPS (4w, 32 clients)** | **147k req/sec** | 3,200 full HTTP/1.1 requests in 21 ms (`6 µs/req`, `BufReader` + `BufWriter`) |
 
 ---
 
 ## Getting Started
 
-Import `baguio` into any Goose program and compile with `goose build` (Goose programs using `thread_fn` require `goose build`):
+Import `baguio` into any Goose program and compile with `goose build`:
 
 ```goose
 import std;
@@ -100,9 +157,7 @@ fn process(ctx: baguio::WorkerContext, item: WorkItem) {
 }
 
 thread_fn worker(rt: baguio::Runtime, worker_id: i64) {
-    baguio::run_worker<WorkItem>(rt, worker_id) { ctx, item =>
-        process(ctx, item);
-    };
+    baguio::run_worker<WorkItem>(rt, worker_id, process);
 }
 
 fn main() {
@@ -116,80 +171,38 @@ fn main() {
 
     var total: i64 = 0;
     for h in handles {
-        let res, ok = baguio::join<WorkResult>(h);
+        let res, ok = baguio::join_take<WorkResult>(h);
         assert(ok);
         total += res.squared;
     }
-    print("total=", total); // 650
+    print("total=", total, "\n"); // 650
 
-    baguio::close(rt, tids);
+    // Inspect poll latency histogram & live tasks
+    let hist = baguio::poll_histogram(rt);
+    print("polls=", hist.total_samples, " p99_ns=", hist.p99_ns, "\n");
+
+    baguio::close(rt, tids[..]);
 }
 ```
 
-### Multi-Threaded Goose `coro fn` Runtime
-
-`baguio::CoroRuntime` schedules flat Goose `coro fn` frames across OS worker threads with timers, yields, bounded channels, semaphores, and notifies:
+### Live Task Dump & Deadlock Inspection
 
 ```goose
-import std;
-import baguio from "path/to/baguio";
-
-coro fn async_job(id: i64, out_ch: baguio::Channel) -> i64 yield baguio::Wait resume baguio::Event {
-    yield baguio::wait_sleep_ms(5);
-    yield baguio::wait_yield();
-    loop {
-        let st = baguio::try_send_raw(out_ch, id * 10);
-        if st == baguio::CH_OK { break; }
-        yield baguio::wait_send(out_ch);
-    }
-    return id;
+let entries = baguio::dump_tasks(rt);
+for e in entries {
+    print("task=", e.task_id, " state=", baguio::task_state_name(e.state),
+          " wait=", baguio::wait_kind_name(e.wait_kind), "\n");
 }
-
-fn step_job(f: async_job&, ev: baguio::Event) -> baguio::PollStep {
-    return baguio::poll_coro(f, ev);
-}
-
-thread_fn coro_worker(rt: baguio::CoroRuntime, worker_id: i64) {
-    baguio::coro_worker_loop<async_job>(rt, worker_id, step_job);
-}
+// Or format a complete human-readable diagnostic snapshot:
+let report = baguio::dump_tasks_text(rt);
+print(report[..]);
 ```
 
-> **Note on Goose versions:** Direct `yield baguio::wait_*()` constructors work on Goose `v2026.6` and later. Composable namespaced sub-coroutines (`baguio::sleep_ms`, `baguio::yield_now`, `baguio::recv_raw`, `baguio::send_raw`, `baguio::acquire`, `baguio::wait_notify`) are also included in `coro.goose` and require Goose post-`v2026.6` (commit `53f6ea2` or newer).
-
 ---
 
-## API Overview
+## Building, Testing & Hardening
 
-### Runtime (`runtime.goose`)
-- **Lifecycle:** `default_config()`, `runtime_new()`, `runtime_new(workers)`, `runtime_with_config(cfg)`, `start_workers(rt, worker_fn)`, `wait_idle(rt)`, `shutdown(rt)`, `shutdown_now(rt)`, `close(rt, tids)`, `destroy(rt)`
-- **Spawning:**
-  - External: `spawn<T>(rt, task)`, `spawn_tagged<T>(rt, tag, task)`, `spawn_raw(rt, arg0, arg1)`, `spawn_raw(rt, tag, arg0, arg1)`
-  - Local worker fast path: `spawn<T>(ctx, task)`, `spawn_tagged<T>(ctx, tag, task)`, `spawn_raw(ctx, arg0, arg1)`, `spawn_raw(ctx, tag, arg0, arg1)`
-- **Worker loops & polling:** `run_worker<T>(rt, worker_id) { ctx, task => ... }`, `run_raw_worker(rt, worker_id) { ctx => ... }`, `complete(ctx, val)`, `complete_raw(ctx, val)`, `park(ctx, state)`, `park_raw(ctx, a0, a1)`, `yield_task(ctx, state)`, `yield_raw(ctx, a0, a1)`, `consume_budget(ctx)`
-- **JoinHandle:** `join<R>(h)`, `try_join<R>(h)`, `join_raw(h)`, `try_join_raw(h)`, `watch_join(ctx, h)`, `cancel(h)`, `is_finished(h)`, `join_status(h)`, `release(h)`
-- **Metrics:** `metrics(rt)` (`Metrics`), `worker_metrics(rt, worker_id)` (`WorkerMetrics`)
-
-### Time (`time.goose`)
-- `now_ns()`, `duration_us(us)`, `duration_ms(ms)`, `duration_secs(s)`
-- `timer_after_ns(ctx, ns)`, `timer_after_ms(ctx, ms)`, `timer_at_ns(ctx, deadline_ns)`, `timer_cancel(rt, timer_id)`, `fire_due_timers(rt, worker_id)`
-
-### Sync (`sync.goose`)
-- **`Oneshot`:** `oneshot_new(rt)`, `send<T>` / `send_raw`, `try_recv<T>` / `try_recv_raw`, `recv_blocking<T>` / `recv_blocking_raw`, `watch(o, ctx)`, `close`, `destroy`
-- **`Channel` (bounded MPMC/MPSC):** `channel_new(rt, cap)`, `try_send<T>` / `try_send_raw`, `send_blocking<T>` / `send_blocking_raw`, `try_recv<T>` / `try_recv_raw`, `recv_blocking<T>` / `recv_blocking_raw`, `watch_send(ch, ctx)`, `watch_recv(ch, ctx)`, `chan_len`, `chan_cap`, `is_closed`, `close`, `destroy`
-- **`Notify`:** `notify_new(rt)`, `notify_one`, `notify_waiters`, `try_consume`, `has_permit`, `watch(n, ctx)`, `wait_blocking`, `destroy`
-- **`Semaphore`:** `semaphore_new(rt, permits)`, `try_acquire`, `acquire_blocking`, `watch_acquire(s, ctx, permits)`, `release`, `available_permits`, `close`, `destroy`
-- **`Barrier`:** `barrier_new(rt, parties)`, `arrive_async(b, ctx)`, `wait_blocking`, `destroy`
-
-### Coroutines (`coro.goose`)
-- `coro_runtime_new(workers)`, `coro_start_workers(rt, worker_fn)`, `coro_spawn<T>(rt, frame)`, `coro_worker_loop<T>(rt, worker_id, step_fn)`, `poll_coro(f, ev)`, `coro_wait_idle(rt)`, `coro_close(rt, tids)`
-- Wait constructors: `wait_yield()`, `wait_sleep_ns(ns)`, `wait_sleep_ms(ms)`, `wait_recv(ch)`, `wait_send(ch)`, `wait_notify_on(n)`, `wait_semaphore(s, permits)`
-- Metrics: `coro_in_flight(rt)`, `coro_total_polls(rt)`, `coro_total_steals(rt)`
-
----
-
-## Building, Testing & Examples
-
-Run the full test suite (6 test suites covering lock-free deques, batch stealing & overflow, LIFO slots, `JoinHandle` & cancellation, monotonic timers, all sync primitives, multi-threaded `coro fn` scheduling, and a 10,000+ task 8-worker stress test):
+Run the full 20-test automated suite:
 
 ```bash
 bash test/run_tests.sh
@@ -197,28 +210,18 @@ bash test/run_tests.sh
 GOOSE=/path/to/goose bash test/run_tests.sh
 ```
 
+Run the C11 strict compiler warning audit, GCC `-fanalyzer` static analysis, hardened C harness, and ASan/UBSan/TSan suite (when sanitizer runtimes are installed):
+
+```bash
+bash test/run_sanitizers.sh
+```
+
 Build and run any example:
 
 ```bash
 goose build examples/quickstart.goose -o examples/quickstart && ./examples/quickstart
-goose build examples/work_stealing_demo.goose -o examples/work_stealing_demo && ./examples/work_stealing_demo
-goose build examples/coro_runtime.goose -o examples/coro_runtime && ./examples/coro_runtime
-goose build examples/pipeline.goose -o examples/pipeline && ./examples/pipeline
-goose build examples/benchmark.goose -o examples/benchmark && ./examples/benchmark
+goose build examples/http_server.goose -o examples/http_server && ./examples/http_server
+goose build examples/http_bench.goose -o examples/http_bench && ./examples/http_bench
 ```
 
----
-
-## Benchmarks
-
-Measured with `examples/benchmark.goose` on Linux x86_64 (GCC `-O2`, 24 hardware threads):
-
-| Benchmark | Workers | Result |
-|---|---|---|
-| Raw task spawn + execute (200,200 tasks) | 1w | 86 ms (~2.33M tasks/s) |
-| Raw task spawn + execute (200,200 tasks) | 2w | 83 ms (~2.39M tasks/s, 24k stolen) |
-| Skewed single-seed CPU work stealing (4,000 tasks) | 1w | 95 ms (baseline) |
-| Skewed single-seed CPU work stealing (4,000 tasks) | 2w | 48 ms (**1.99x** speedup, 1,486 stolen) |
-| Skewed single-seed CPU work stealing (4,000 tasks) | 4w | 24 ms (**3.94x** speedup, 3,487 stolen) |
-| Skewed single-seed CPU work stealing (4,000 tasks) | 8w | 9 ms (**9.93x** speedup, 4,991 stolen) |
-| Bounded MPMC `Channel` (100,000 msgs, 4P/4C, cap 256) | 4w | 25 ms (**~3.85–4.05M msgs/s**) |
+See [PHASES.MD](PHASES.MD) for the full architectural design and phase-by-phase completion report.
