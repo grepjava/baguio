@@ -62,6 +62,7 @@ typedef struct bg_io_reg {
     bool             inited;
     bool             open;
     int              fd;
+    uint32_t         interest;
     bg_waker_list_t  read_wakers;
     bg_waker_list_t  write_wakers;
     uint32_t         free_next;
@@ -418,8 +419,10 @@ int64_t bg_io_driver_turn(struct bg_io_driver *drv, int64_t timeout_ms, int64_t 
  * FD Registration & Close
  * ========================================================================== */
 
-static uint64_t io_register_fd(struct bg_io_driver *drv, int fd, uint32_t init_readiness) {
+static uint64_t io_register_fd_ex(struct bg_io_driver *drv, int fd,
+                                  uint32_t interest, uint32_t init_readiness) {
     if (!drv || fd < 0) return 0;
+    if (interest == 0u) interest = BG_IO_INTEREST_BOTH;
 
     bg_mutex_lock(&drv->slab_mu);
     uint32_t idx;
@@ -460,8 +463,9 @@ static uint64_t io_register_fd(struct bg_io_driver *drv, int fd, uint32_t init_r
     if (next_gen == 0u) next_gen = 1u;
 
     bg_mutex_lock(&reg->mu);
-    reg->fd   = fd;
-    reg->open = true;
+    reg->fd       = fd;
+    reg->interest = interest;
+    reg->open     = true;
     atomic_store_explicit(&reg->state, (uint64_t)init_readiness, memory_order_release);
     atomic_store_explicit(&reg->gen, next_gen, memory_order_release);
     bg_mutex_unlock(&reg->mu);
@@ -472,20 +476,31 @@ static uint64_t io_register_fd(struct bg_io_driver *drv, int fd, uint32_t init_r
 #if defined(__linux__)
     struct epoll_event ev;
     memset(&ev, 0, sizeof(ev));
-    ev.events = EPOLLIN | EPOLLOUT | EPOLLET
+    ev.events = EPOLLET;
+    if (interest & BG_IO_INTEREST_READ) {
+        ev.events |= EPOLLIN
 #ifdef EPOLLRDHUP
-              | EPOLLRDHUP
+                  | EPOLLRDHUP
 #endif
-              ;
+                  ;
+    }
+    if (interest & BG_IO_INTEREST_WRITE) {
+        ev.events |= EPOLLOUT;
+    }
     ev.data.u64 = io_id;
     if (epoll_ctl(drv->poll_fd, EPOLL_CTL_ADD, fd, &ev) < 0) {
         ok = false;
     }
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
     struct kevent kevs[2];
-    EV_SET(&kevs[0], (uintptr_t)fd, EVFILT_READ,  EV_ADD | EV_ENABLE | EV_CLEAR, 0, 0, (void *)(uintptr_t)io_id);
-    EV_SET(&kevs[1], (uintptr_t)fd, EVFILT_WRITE, EV_ADD | EV_ENABLE | EV_CLEAR, 0, 0, (void *)(uintptr_t)io_id);
-    if (kevent(drv->poll_fd, kevs, 2, NULL, 0, NULL) < 0) {
+    int n_kev = 0;
+    if (interest & BG_IO_INTEREST_READ) {
+        EV_SET(&kevs[n_kev++], (uintptr_t)fd, EVFILT_READ,  EV_ADD | EV_ENABLE | EV_CLEAR, 0, 0, (void *)(uintptr_t)io_id);
+    }
+    if (interest & BG_IO_INTEREST_WRITE) {
+        EV_SET(&kevs[n_kev++], (uintptr_t)fd, EVFILT_WRITE, EV_ADD | EV_ENABLE | EV_CLEAR, 0, 0, (void *)(uintptr_t)io_id);
+    }
+    if (n_kev > 0 && kevent(drv->poll_fd, kevs, n_kev, NULL, 0, NULL) < 0) {
         ok = false;
     }
 #endif
@@ -509,6 +524,17 @@ static uint64_t io_register_fd(struct bg_io_driver *drv, int fd, uint32_t init_r
     return io_id;
 }
 
+static uint64_t io_register_fd(struct bg_io_driver *drv, int fd, uint32_t init_readiness) {
+    return io_register_fd_ex(drv, fd, BG_IO_INTEREST_BOTH, init_readiness);
+}
+
+uint64_t bg_io_register_raw_fd(struct bg_io_driver *drv, int fd,
+                               uint32_t interest, uint32_t init_readiness) {
+    if (!drv || fd < 0) return 0;
+    io_set_nonblock_cloexec(fd);
+    return io_register_fd_ex(drv, fd, interest, init_readiness);
+}
+
 void baguio_io_close(uint64_t drv_handle, uint64_t io_id) {
     struct bg_io_driver *drv = (struct bg_io_driver *)(uintptr_t)drv_handle;
     if (!drv || io_id == 0) return;
@@ -522,15 +548,17 @@ void baguio_io_close(uint64_t drv_handle, uint64_t io_id) {
     bg_waker_list_init(&wake_r);
     bg_waker_list_init(&wake_w);
     int fd_to_close = -1;
+    uint32_t close_interest = BG_IO_INTEREST_BOTH;
 
     bg_mutex_lock(&reg->mu);
     if (atomic_load_explicit(&reg->gen, memory_order_acquire) != expected_gen || !reg->open) {
         bg_mutex_unlock(&reg->mu);
         return;
     }
-    reg->open   = false;
-    fd_to_close = reg->fd;
-    reg->fd     = -1;
+    reg->open      = false;
+    fd_to_close    = reg->fd;
+    close_interest = reg->interest;
+    reg->fd        = -1;
     uint32_t dead_gen = expected_gen + 1u;
     if (dead_gen == 0u) dead_gen = 1u;
     atomic_store_explicit(&reg->gen, dead_gen, memory_order_release);
@@ -548,9 +576,17 @@ void baguio_io_close(uint64_t drv_handle, uint64_t io_id) {
         (void)epoll_ctl(drv->poll_fd, EPOLL_CTL_DEL, fd_to_close, NULL);
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
         struct kevent kevs[2];
-        EV_SET(&kevs[0], (uintptr_t)fd_to_close, EVFILT_READ,  EV_DELETE, 0, 0, NULL);
-        EV_SET(&kevs[1], (uintptr_t)fd_to_close, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
-        (void)kevent(drv->poll_fd, kevs, 2, NULL, 0, NULL);
+        int n_kev = 0;
+        if (close_interest & BG_IO_INTEREST_READ) {
+            EV_SET(&kevs[n_kev++], (uintptr_t)fd_to_close, EVFILT_READ,  EV_DELETE, 0, 0, NULL);
+        }
+        if (close_interest & BG_IO_INTEREST_WRITE) {
+            EV_SET(&kevs[n_kev++], (uintptr_t)fd_to_close, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+        }
+        if (n_kev > 0) (void)kevent(drv->poll_fd, kevs, n_kev, NULL, 0, NULL);
+        (void)close_interest;
+#else
+        (void)close_interest;
 #endif
         close(fd_to_close);
     }
@@ -762,7 +798,11 @@ int64_t baguio_io_try_read(uint64_t drv_handle, uint64_t io_id, gs_rref out, int
     return res;
 }
 
-static int64_t io_raw_read(uint64_t drv_handle, uint64_t io_id, uint8_t *dst, size_t want) {
+int64_t bg_io_raw_read(uint64_t drv_handle, uint64_t io_id, uint8_t *dst, size_t want);
+static inline int64_t io_raw_read(uint64_t drv_handle, uint64_t io_id, uint8_t *dst, size_t want) {
+    return bg_io_raw_read(drv_handle, io_id, dst, want);
+}
+int64_t bg_io_raw_read(uint64_t drv_handle, uint64_t io_id, uint8_t *dst, size_t want) {
     struct bg_io_driver *drv = (struct bg_io_driver *)(uintptr_t)drv_handle;
     bg_io_reg_t *reg = NULL;
     int fd = io_load_fd(drv, io_id, &reg);

@@ -14,6 +14,9 @@ test/test_sync_extended
 test/test_select
 test/test_tcp_echo
 test/test_udp
+test/test_fs
+test/test_process
+test/test_signal
 examples/quickstart
 examples/work_stealing_demo
 examples/coro_runtime

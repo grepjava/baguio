@@ -21,6 +21,9 @@ TESTS=(
     test_select
     test_tcp_echo
     test_udp
+    test_fs
+    test_process
+    test_signal
 )
 
 BUILT_BINS=()

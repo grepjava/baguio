@@ -438,6 +438,9 @@ uint64_t                 bg_rt_alloc_blocking_task(bg_runtime_t *rt, int64_t fro
 bool                     bg_rt_begin_blocking_task(bg_runtime_t *rt, uint64_t task_id,
                                                    baguio_popped_t *out);
 void                     bg_rt_finish_blocking_if_running(uint64_t rt_handle, uint64_t task_id);
+void                     bg_rt_complete_task_both(uint64_t rt_handle, int64_t worker_id,
+                                                  uint64_t task_id, int64_t raw_val,
+                                                  const uint8_t *bytes_data, int64_t bytes_len);
 
 /* Lifecycle callbacks invoked by scheduler when a task completes/cancels */
 void bg_join_set_notify_done(struct bg_join_set *js, uint64_t task_id, int64_t from_worker);
@@ -490,7 +493,18 @@ void                 bg_io_driver_wake(struct bg_io_driver *drv);
 int64_t              bg_io_driver_turn(struct bg_io_driver *drv, int64_t timeout_ms, int64_t from_worker);
 int64_t              bg_io_driver_active_count(struct bg_io_driver *drv);
 
+#define BG_IO_INTEREST_READ  (1u << 0)
+#define BG_IO_INTEREST_WRITE (1u << 1)
+#define BG_IO_INTEREST_BOTH  (BG_IO_INTEREST_READ | BG_IO_INTEREST_WRITE)
+
+uint64_t bg_io_register_raw_fd(struct bg_io_driver *drv, int fd,
+                               uint32_t interest, uint32_t init_readiness);
+int64_t  bg_io_raw_read(uint64_t drv_handle, uint64_t io_id, uint8_t *dst, size_t want);
+
 int64_t bg_io_register_readable_select(uint64_t drv_handle, uint64_t io_id, struct bg_select_set *sel, int64_t branch);
 int64_t bg_io_register_writable_select(uint64_t drv_handle, uint64_t io_id, struct bg_select_set *sel, int64_t branch);
+
+/* Async OS signal internal hook for forked child reset (implemented in src/baguio_signal.c) */
+void bg_signal_reset_in_child(void);
 
 #endif /* BAGUIO_INTERNAL_H */

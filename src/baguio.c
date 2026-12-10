@@ -1499,10 +1499,9 @@ static void rt_complete_task(uint64_t rt_handle, int64_t worker_id, uint64_t tas
     if (gr_gen(atomic_load_explicit(&t->gen_refs, memory_order_acquire)) == expected_gen) {
         uint32_t cur_st = atomic_load_explicit(&t->state, memory_order_acquire);
         if (!(cur_st & (TASK_STATE_COMPLETE | TASK_STATE_CANCELLED))) {
+            t->raw_result = raw_val;
             if (is_bytes) {
                 bg_buf_set(&t->result, bytes_data, bytes_len);
-            } else {
-                t->raw_result = raw_val;
             }
         }
     }
@@ -1544,6 +1543,12 @@ void baguio_task_complete_bytes(uint64_t rt_handle, int64_t worker_id, uint64_t 
 
 void baguio_task_complete_raw(uint64_t rt_handle, int64_t worker_id, uint64_t task_id, int64_t result) {
     rt_complete_task(rt_handle, worker_id, task_id, false, result, NULL, 0);
+}
+
+void bg_rt_complete_task_both(uint64_t rt_handle, int64_t worker_id, uint64_t task_id,
+                              int64_t raw_val, const uint8_t *bytes_data, int64_t bytes_len) {
+    rt_complete_task(rt_handle, worker_id, task_id, (bytes_data != NULL && bytes_len > 0),
+                     raw_val, bytes_data, bytes_len);
 }
 
 void baguio_task_finish_if_running(uint64_t rt_handle, int64_t worker_id, uint64_t task_id) {

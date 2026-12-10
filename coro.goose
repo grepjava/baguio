@@ -11,6 +11,8 @@ import .time;
 import .sync;
 import .task;
 import .net;
+import .signal;
+import .process;
 import .select;
 
 // ============================================================================
@@ -96,6 +98,9 @@ fn wait_readable(l: UnixListener) -> Wait { return Wait.IoReadable { io: as_io(l
 fn wait_readable(s: UnixStream) -> Wait { return Wait.IoReadable { io: as_io(s) }; }
 fn wait_accept(l: TcpListener) -> Wait { return Wait.IoReadable { io: as_io(l) }; }
 fn wait_accept(l: UnixListener) -> Wait { return Wait.IoReadable { io: as_io(l) }; }
+fn wait_readable(sig: SignalStream) -> Wait { return Wait.IoReadable { io: as_io(sig) }; }
+fn wait_signal(sig: SignalStream) -> Wait { return Wait.IoReadable { io: as_io(sig) }; }
+fn wait_exit(c: Child) -> Wait { return Wait.IoReadable { io: child_exit_io(c) }; }
 fn wait_writable(io: IoReg) -> Wait { return Wait.IoWritable { io: io }; }
 fn wait_writable(s: TcpStream) -> Wait { return Wait.IoWritable { io: as_io(s) }; }
 fn wait_writable(u: UdpSocket) -> Wait { return Wait.IoWritable { io: as_io(u) }; }
@@ -363,6 +368,15 @@ fn unix_bind(rt: CoroRuntime, path: const u8[:]) -> UnixListener {
 }
 fn unix_connect(rt: CoroRuntime, path: const u8[:]) -> UnixStream, i64 {
     return unix_connect(io_driver(rt), path);
+}
+fn signal_unix(rt: CoroRuntime, sig_kind: i64) -> SignalStream {
+    return signal_unix(io_driver(rt), sig_kind);
+}
+fn signal_ctrl_c(rt: CoroRuntime) -> SignalStream {
+    return signal_ctrl_c(io_driver(rt));
+}
+fn cmd_spawn(rt: CoroRuntime, cmd: Command) -> Child {
+    return cmd_spawn(io_driver(rt), cmd);
 }
 
 fn coro_start_workers<W>(rt: CoroRuntime) -> i64[>..] {

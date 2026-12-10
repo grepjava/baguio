@@ -8,6 +8,8 @@ import .time;
 import .sync;
 import .task;
 import .net;
+import .signal;
+import .process;
 
 const SELECT_MAX_BRANCHES: i64 = 16;
 
@@ -153,6 +155,15 @@ fn on_readable(s: SelectSpec&, l: UnixListener) -> i64 {
 }
 fn on_readable(s: SelectSpec&, st: UnixStream) -> i64 {
     return select_push(s, SEL_IO_READABLE, st.drv, st.id);
+}
+fn on_readable(s: SelectSpec&, sig: SignalStream) -> i64 {
+    return select_push(s, SEL_IO_READABLE, sig.drv, sig.io_id);
+}
+fn on_signal(s: SelectSpec&, sig: SignalStream) -> i64 {
+    return select_push(s, SEL_IO_READABLE, sig.drv, sig.io_id);
+}
+fn on_exit(s: SelectSpec&, c: Child) -> i64 {
+    return select_push(s, SEL_IO_READABLE, c.drv, c.exit_io_id);
 }
 
 fn on_writable(s: SelectSpec&, r: IoReg) -> i64 {

@@ -564,6 +564,115 @@ void     baguio_io_copier_destroy(uint64_t c_handle);
 int64_t  baguio_io_copier_step(uint64_t c_handle);
 int64_t  baguio_io_copier_total(uint64_t c_handle);
 
+/* --------------------------------------------------------------------------
+ * Async Filesystem (src/baguio_fs.c: native blocking pool offload)
+ * -------------------------------------------------------------------------- */
+#define BAGUIO_FS_OPEN_READ   0
+#define BAGUIO_FS_OPEN_CREATE 1
+#define BAGUIO_FS_OPEN_RW     2
+#define BAGUIO_FS_OPEN_APPEND 3
+
+#define BAGUIO_SEEK_START     0
+#define BAGUIO_SEEK_CURRENT   1
+#define BAGUIO_SEEK_END       2
+
+typedef struct {
+    int64_t size;
+    int64_t modified_ns;
+    int64_t permissions;
+    int64_t is_file;
+    int64_t is_dir;
+    int64_t exists;
+} baguio_fs_metadata_t;
+
+uint64_t baguio_fs_read(uint64_t rt_handle, int64_t from_worker, baguio_bytes_t path);
+uint64_t baguio_fs_write(uint64_t rt_handle, int64_t from_worker,
+                         baguio_bytes_t path, baguio_bytes_t data);
+uint64_t baguio_fs_copy(uint64_t rt_handle, int64_t from_worker,
+                        baguio_bytes_t from_path, baguio_bytes_t to_path);
+uint64_t baguio_fs_rename(uint64_t rt_handle, int64_t from_worker,
+                          baguio_bytes_t from_path, baguio_bytes_t to_path);
+uint64_t baguio_fs_remove_file(uint64_t rt_handle, int64_t from_worker, baguio_bytes_t path);
+uint64_t baguio_fs_remove_dir(uint64_t rt_handle, int64_t from_worker, baguio_bytes_t path);
+uint64_t baguio_fs_remove_dir_all(uint64_t rt_handle, int64_t from_worker, baguio_bytes_t path);
+uint64_t baguio_fs_create_dir(uint64_t rt_handle, int64_t from_worker, baguio_bytes_t path);
+uint64_t baguio_fs_create_dir_all(uint64_t rt_handle, int64_t from_worker, baguio_bytes_t path);
+uint64_t baguio_fs_metadata(uint64_t rt_handle, int64_t from_worker, baguio_bytes_t path);
+uint64_t baguio_fs_read_dir(uint64_t rt_handle, int64_t from_worker, baguio_bytes_t path);
+
+uint64_t baguio_fs_open(uint64_t rt_handle, int64_t from_worker,
+                        baguio_bytes_t path, int64_t mode);
+uint64_t baguio_fs_file_read(uint64_t rt_handle, int64_t from_worker,
+                             uint64_t file_handle, int64_t max_bytes);
+uint64_t baguio_fs_file_write(uint64_t rt_handle, int64_t from_worker,
+                              uint64_t file_handle, baguio_bytes_t data);
+uint64_t baguio_fs_file_seek(uint64_t rt_handle, int64_t from_worker,
+                             uint64_t file_handle, int64_t offset, int64_t whence);
+uint64_t baguio_fs_file_sync(uint64_t rt_handle, int64_t from_worker,
+                             uint64_t file_handle, bool data_only);
+uint64_t baguio_fs_file_metadata(uint64_t rt_handle, int64_t from_worker, uint64_t file_handle);
+uint64_t baguio_fs_file_close(uint64_t rt_handle, int64_t from_worker, uint64_t file_handle);
+void     baguio_fs_file_close_sync(uint64_t file_handle);
+
+int64_t  baguio_fs_join_status(uint64_t rt_handle, uint64_t task_id);
+int64_t  baguio_fs_join_bytes(uint64_t rt_handle, uint64_t task_id, gs_rref out);
+int64_t  baguio_fs_join_file(uint64_t rt_handle, uint64_t task_id, uint64_t *file_handle_out);
+int64_t  baguio_fs_join_metadata(uint64_t rt_handle, uint64_t task_id,
+                                 baguio_fs_metadata_t *meta_out);
+
+/* --------------------------------------------------------------------------
+ * Async OS Signals (src/baguio_signal.c: async-signal-safe self-pipe reactor)
+ * -------------------------------------------------------------------------- */
+#define BAGUIO_SIG_INT  1
+#define BAGUIO_SIG_TERM 2
+#define BAGUIO_SIG_HUP  3
+#define BAGUIO_SIG_USR1 4
+#define BAGUIO_SIG_USR2 5
+#define BAGUIO_SIG_ALRM 6
+#define BAGUIO_SIG_CHLD 7
+#define BAGUIO_SIG_PIPE 8
+
+uint64_t baguio_signal_subscribe(uint64_t drv_handle, int64_t sig_kind, uint64_t *io_id_out);
+int64_t  baguio_signal_try_recv(uint64_t sig_handle);
+void     baguio_signal_close(uint64_t sig_handle);
+bool     baguio_signal_raise_self(int64_t sig_kind);
+
+/* --------------------------------------------------------------------------
+ * Async Subprocesses (src/baguio_process.c: reactor pipes + pidfd/SIGCHLD)
+ * -------------------------------------------------------------------------- */
+#define BAGUIO_STDIO_INHERIT 0
+#define BAGUIO_STDIO_PIPED   1
+#define BAGUIO_STDIO_NULL    2
+
+typedef struct {
+    int64_t  pid;
+    uint64_t stdin_io_id;
+    uint64_t stdout_io_id;
+    uint64_t stderr_io_id;
+    uint64_t exit_io_id;
+} baguio_child_info_t;
+
+uint64_t baguio_cmd_create(baguio_bytes_t program);
+void     baguio_cmd_destroy(uint64_t cmd_handle);
+void     baguio_cmd_arg(uint64_t cmd_handle, baguio_bytes_t arg);
+void     baguio_cmd_env(uint64_t cmd_handle, baguio_bytes_t key, baguio_bytes_t val);
+void     baguio_cmd_env_clear(uint64_t cmd_handle);
+void     baguio_cmd_current_dir(uint64_t cmd_handle, baguio_bytes_t dir);
+void     baguio_cmd_stdin(uint64_t cmd_handle, int64_t cfg);
+void     baguio_cmd_stdout(uint64_t cmd_handle, int64_t cfg);
+void     baguio_cmd_stderr(uint64_t cmd_handle, int64_t cfg);
+void     baguio_cmd_kill_on_drop(uint64_t cmd_handle, bool enabled);
+
+uint64_t baguio_cmd_spawn(uint64_t drv_handle, uint64_t cmd_handle,
+                          baguio_child_info_t *info_out);
+bool     baguio_child_try_wait(uint64_t child_handle, int64_t *code_out, int64_t *signal_out);
+bool     baguio_child_kill(uint64_t child_handle);
+bool     baguio_child_signal(uint64_t child_handle, int64_t sig_kind);
+void     baguio_child_close_stdin(uint64_t child_handle);
+void     baguio_child_close_stdout(uint64_t child_handle);
+void     baguio_child_close_stderr(uint64_t child_handle);
+void     baguio_child_close(uint64_t child_handle);
+
 #ifdef __cplusplus
 }
 #endif

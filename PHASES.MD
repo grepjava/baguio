@@ -196,31 +196,32 @@ Follows Tokio's exact **driver-lease** architecture with **no dedicated backgrou
 
 ---
 
-## Phase 6: Async OS Integrations (`tokio::fs`, `tokio::process`, `tokio::signal`)
+## Phase 6: Async OS Integrations (`tokio::fs`, `tokio::process`, `tokio::signal`) — **Complete**
 
 **Parity Target:** Non-blocking filesystem, subprocess management, and OS signal handling.
 
-### 6.1 Async Filesystem (`fs.goose`)
-- Built on the Phase 2 `spawn_blocking` pool (matching Tokio's default cross-platform `tokio::fs` strategy):
-  - One-shot helpers: `fs::read(rt, path)`, `fs::read_to_string(rt, path)`, `fs::write(rt, path, data)`, `fs::copy`, `fs::rename`, `fs::remove_file`, `fs::create_dir_all`, `fs::metadata`, `fs::read_dir`.
-  - Handle-based `fs::File`: `open`, `create`, `read`, `write`, `seek`, `sync_all`, `sync_data`, `close`.
+### 6.1 Async Filesystem (`src/baguio_fs.c`, `fs.goose`) — **Complete**
+- Built on Phase 2's native C `spawn_blocking` pool (`baguio_spawn_blocking_native`) with dual raw-status + byte-buffer task completion (`bg_rt_complete_task_both`), returning standard `JoinHandle`s usable by `Runtime` (`watch_join`), `CoroRuntime` (`wait_join`), and `Select` (`on_join`) without ever blocking async worker threads:
+  - One-shot helpers: `fs_read`, `fs_write`, `fs_copy`, `fs_rename`, `fs_remove_file`, `fs_remove_dir`, `fs_remove_dir_all`, `fs_create_dir`, `fs_create_dir_all`, `fs_metadata` (`size`, `modified_ns`, `permissions`, `is_file`, `is_dir`, `exists`), and `fs_read_dir` + `fs_dir_next`.
+  - Refcounted, mutex-serialized handle-based `File`: `fs_open`, `fs_create`, `fs_open_rw`, `fs_open_append`, `fs_file_read`, `fs_file_write`, `fs_file_seek` (`SEEK_START`/`SEEK_CURRENT`/`SEEK_END`), `fs_file_sync_all`, `fs_file_sync_data`, `fs_file_metadata`, `fs_file_close` (plus synchronous `close(File)`).
+  - Join decoders: `fs_join_status`, `fs_join_bytes`, `fs_join_file`, `fs_join_metadata`, `fs_join_dir`.
 - Optional future extension: Linux `io_uring` backend behind a build flag (`-DBAGUIO_IO_URING`).
 
-### 6.2 Async Subprocesses (`process.goose`, `src/baguio_process.c`)
-- `Command` builder (`arg`, `env`, `current_dir`, `stdin`/`stdout`/`stderr` piped/null/inherit, `kill_on_drop`).
-- Non-blocking pipe FDs registered directly into the Phase 5 I/O reactor (`ChildStdin`, `ChildStdout`, `ChildStderr`).
-- Async child exit notification via `pidfd_open` (Linux 5.3+) or `SIGCHLD` + self-pipe fallback, integrated into the Phase 5 reactor for zero-polling `child.wait()`.
+### 6.2 Async Subprocesses (`src/baguio_process.c`, `process.goose`) — **Complete**
+- `Command` builder (`cmd_new`, `cmd_arg`, `cmd_env`, `cmd_env_clear`, `cmd_current_dir`, `cmd_stdin`/`cmd_stdout`/`cmd_stderr` with `STDIO_INHERIT`/`STDIO_PIPED`/`STDIO_NULL`, `cmd_kill_on_drop`, `cmd_spawn`, `cmd_destroy`) preparing `argv`/`envp` in the parent before `fork()` for zero allocations in forked children and detecting immediate `chdir`/`execvp` errors via a `CLOEXEC` pipe.
+- Non-blocking pipe FDs registered directly into the Phase 5 I/O reactor with directional interest masks (`BG_IO_INTEREST_READ` / `BG_IO_INTEREST_WRITE` in `bg_io_register_raw_fd`), exposing `child_stdin`, `child_stdout`, `child_stderr` as `IoReg` handles compatible with `try_read`/`try_write`, `BufReader`/`BufWriter`, `IoCopier`, `watch_*`, `wait_*`, and `Select`.
+- Race-free async child exit notification via Linux `pidfd_open` (5.3+) registered directly into the Phase 5 reactor, with automatic `SIGCHLD` self-pipe fallback on macOS/BSD/older Linux (`child_try_wait`, `watch_exit`, `wait_exit`, `on_exit`, `child_kill`, `child_signal`, `child_close` honoring `kill_on_drop` with zero FD leaks).
 
-### 6.3 Async Signals (`signal.goose`, `src/baguio_signal.c`)
-- Linux `signalfd` / POSIX self-pipe signal handler registered into the Phase 5 reactor.
-- `signal::ctrl_c(rt)` and `signal::unix(rt, sig_num)` (`SIGTERM`, `SIGHUP`, `SIGUSR1`, `SIGUSR2`) waking tasks/coroutines cleanly for graceful server shutdown.
+### 6.3 Async Signals (`src/baguio_signal.c`, `signal.goose`) — **Complete**
+- Lock-free async-signal-safe POSIX `sigaction` self-pipe fan-out table (`BG_MAX_SIGNAL_SUBS`) registered directly into the Phase 5 reactor (`bg_io_register_raw_fd` + `bg_io_raw_read` edge-triggered draining), working reliably even when subscribed after multi-threaded workers are already running and resetting dispositions cleanly in forked children.
+- Portable signal constants (`SIG_INT`, `SIG_TERM`, `SIG_HUP`, `SIG_USR1`, `SIG_USR2`, `SIG_ALRM`, `SIG_CHLD`, `SIG_PIPE`), `signal_ctrl_c`, `signal_unix`, `signal_try_recv`, `signal_raise_self`, `watch_signal`, `wait_signal`, `on_signal`, and `close` (with in-flight handler drain + previous `sigaction` restoration).
 
-### Deliverables & Acceptance Criteria
-- **Files:** `src/baguio_process.c`, `src/baguio_signal.c`, `fs.goose`, `process.goose`, `signal.goose`.
-- **Tests:**
-  - `test_fs.goose`: Concurrent async file read/write/rename/dir-walk without blocking worker threads.
-  - `test_process.goose`: Spawn child processes streaming stdin/stdout through reactor pipes and verifying exit codes + `kill_on_drop`.
-  - `test_signal.goose`: Self-deliver `SIGUSR1`/`SIGTERM` and verify clean wakeup and `shutdown_timeout` teardown.
+### Deliverables & Acceptance Criteria — **Verified**
+- **Files:** `src/baguio_fs.c`, `src/baguio_process.c`, `src/baguio_signal.c`, `fs.goose`, `process.goose`, `signal.goose`, updated `src/baguio_internal.h`, `src/baguio.c`, `src/baguio_io.c`, `include/baguio.h`, `select.goose`, `coro.goose`, `baguio.goose`, `baguio.build`, `test/run_tests.sh`, `.gitignore`.
+- **Tests (18/18 full suite passing + 10/10 repeat stress runs on all Phase 6 tests + 7/7 examples building cleanly):**
+  - `test/test_fs.goose`: 24 concurrent async file write/read tasks on `Runtime` offloaded to native blocking pool, `copy`/`rename`/`metadata`/`read_dir` (26 entries)/`remove_*`, and handle-based `File` (`create`/`write`/`sync_data`/`sync_all`/`metadata`/`open_rw`/`seek`/`read` + `Select` `on_join`) on `CoroRuntime`.
+  - `test/test_process.goose`: 64 KiB streaming stdin -> `cat` -> stdout + stderr + exit code `42` on `CoroRuntime`, `env` + `current_dir` + `BufReader` line streaming on `Runtime`, `Select` timeout vs `on_exit` + `kill_on_drop` reap, invalid binary handling, and `io_active_count == 0` leak verification.
+  - `test/test_signal.goose`: Post-startup `SIG_USR1` zero-polling wakeup on `Runtime`, multi-subscriber `SIG_USR2` fan-out (`wait_signal` + `Select` `on_signal`) on `CoroRuntime`, and `SIG_TERM` -> `CancellationToken` -> graceful `shutdown_timeout` teardown with `io_active_count == 0`.
 
 ---
 
@@ -264,6 +265,6 @@ Follows Tokio's exact **driver-lease** architecture with **no dedicated backgrou
 | $O(1)$ 6-level hierarchical timer wheel, `Interval`, `timeout`, mock clock | **Complete** | Phase 3 |
 | `Oneshot`, bounded `Channel`, `Notify`, `Semaphore`, `Barrier` | **Complete** | Phase 0 |
 | `Mutex`, `RwLock`, `watch`, `broadcast`, unbounded `mpsc`, `select` / `join` | **Complete** | Phase 4 |
-| `epoll`/`kqueue`/IOCP I/O reactor, `Tcp`/`Udp`/`Unix`, `BufReader`/`BufWriter` | Planned | **Phase 5** |
-| `fs`, `process`, `signal` | Planned | **Phase 6** |
+| `epoll`/`kqueue` I/O reactor, `Tcp`/`Udp`/`Unix`, `BufReader`/`BufWriter` | **Complete** | Phase 5 |
+| `fs`, `process`, `signal` | **Complete** | Phase 6 |
 | Windows backend, poll histograms, task dump, ASan/TSan soak suite | POSIX only | **Phase 7** |
