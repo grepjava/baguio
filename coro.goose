@@ -1,6 +1,7 @@
 // baguio/coro.goose — Multi-threaded work-stealing executor for Goose `coro fn`
 // tasks, with Tokio-style LIFO slot, cooperative offloading/stealing across OS
-// threads, integrated timers, and zero-polling event-driven sync wakers.
+// threads, integrated timers, ABA-free timeout combinators, and zero-polling
+// event-driven sync wakers.
 namespace baguio;
 
 import std;
@@ -18,6 +19,7 @@ enum Wait {
     YieldNow,
     SleepNs { ns: i64 },
     SleepMs { ms: i64 },
+    SleepUntil { deadline_ns: i64 },
     ChannelRecv { ch: Channel },
     ChannelSend { ch: Channel },
     Notify { notify: Notify },
@@ -27,6 +29,10 @@ enum Wait {
     TaskTracker { tracker: TaskTracker },
     JoinSet { js: JoinSet },
     Join { handle: JoinHandle },
+    TimeoutRecv { ch: Channel, deadline_ns: i64 },
+    TimeoutNotify { notify: Notify, deadline_ns: i64 },
+    TimeoutOneshot { os: Oneshot, deadline_ns: i64 },
+    TimeoutJoin { handle: JoinHandle, deadline_ns: i64 },
 }
 
 enum Event {
@@ -49,6 +55,9 @@ fn wait_sleep_ms(ms: i64) -> Wait {
     if ms <= 0 { return Wait.YieldNow; }
     return Wait.SleepMs { ms: ms };
 }
+fn wait_sleep_until(deadline_ns: i64) -> Wait {
+    return Wait.SleepUntil { deadline_ns: deadline_ns };
+}
 fn wait_recv(ch: Channel) -> Wait { return Wait.ChannelRecv { ch: ch }; }
 fn wait_send(ch: Channel) -> Wait { return Wait.ChannelSend { ch: ch }; }
 fn wait_notify_on(n: Notify) -> Wait { return Wait.Notify { notify: n }; }
@@ -60,6 +69,31 @@ fn wait_cancel(tok: CancellationToken) -> Wait { return Wait.Cancelled { token: 
 fn wait_tracker(tr: TaskTracker) -> Wait { return Wait.TaskTracker { tracker: tr }; }
 fn wait_join_set(js: JoinSet) -> Wait { return Wait.JoinSet { js: js }; }
 fn wait_join(h: JoinHandle) -> Wait { return Wait.Join { handle: h }; }
+
+fn wait_timeout_recv_at(ch: Channel, deadline_ns: i64) -> Wait {
+    return Wait.TimeoutRecv { ch: ch, deadline_ns: deadline_ns };
+}
+fn wait_timeout_recv_ms(ch: Channel, timeout_ms: i64) -> Wait {
+    return Wait.TimeoutRecv { ch: ch, deadline_ns: now_ns() + timeout_ms * NS_PER_MS };
+}
+fn wait_timeout_notify_at(n: Notify, deadline_ns: i64) -> Wait {
+    return Wait.TimeoutNotify { notify: n, deadline_ns: deadline_ns };
+}
+fn wait_timeout_notify_ms(n: Notify, timeout_ms: i64) -> Wait {
+    return Wait.TimeoutNotify { notify: n, deadline_ns: now_ns() + timeout_ms * NS_PER_MS };
+}
+fn wait_timeout_oneshot_at(os: Oneshot, deadline_ns: i64) -> Wait {
+    return Wait.TimeoutOneshot { os: os, deadline_ns: deadline_ns };
+}
+fn wait_timeout_oneshot_ms(os: Oneshot, timeout_ms: i64) -> Wait {
+    return Wait.TimeoutOneshot { os: os, deadline_ns: now_ns() + timeout_ms * NS_PER_MS };
+}
+fn wait_timeout_join_at(h: JoinHandle, deadline_ns: i64) -> Wait {
+    return Wait.TimeoutJoin { handle: h, deadline_ns: deadline_ns };
+}
+fn wait_timeout_join_ms(h: JoinHandle, timeout_ms: i64) -> Wait {
+    return Wait.TimeoutJoin { handle: h, deadline_ns: now_ns() + timeout_ms * NS_PER_MS };
+}
 
 // ============================================================================
 // Composable Async Awaitables for User `coro fn` Tasks
@@ -84,6 +118,10 @@ coro fn sleep_ms(ms: i64) yield Wait resume Event {
         return;
     }
     yield Wait.SleepMs { ms: ms };
+}
+
+coro fn sleep_until(deadline_ns: i64) yield Wait resume Event {
+    yield Wait.SleepUntil { deadline_ns: deadline_ns };
 }
 
 struct RecvRaw {
@@ -203,6 +241,8 @@ struct CoroReadyItem {
 struct CoroTimerItem {
     deadline_ns: i64,
     slot: i64,
+    epoch: i64,
+    has_sync_waiter: bool,
 }
 
 // Single-value return wrapper for coroutine step blocks (Goose blocks return one value).
@@ -273,13 +313,45 @@ fn coro_event_from_wait_rc(rc: i64) -> Event {
     return Event.Ready;
 }
 
+const CORO_EPOCH_MASK: i64 = 2147483647; // 0x7FFFFFFF (positive 31-bit epoch)
+
+fn coro_pack_token(slot: i64, epoch: i64) -> i64 {
+    return (slot << 32) | (epoch & CORO_EPOCH_MASK);
+}
+
+fn coro_token_slot(tok: i64) -> i64 {
+    return tok >> 32;
+}
+
+fn coro_token_epoch(tok: i64) -> i64 {
+    return tok & CORO_EPOCH_MASK;
+}
+
+fn coro_ensure_slot(slot_epoch: i64[>..]&, slot_waiting: bool[>..]&, slot: i64) {
+    while slot_epoch.len <= slot {
+        slot_epoch.push(1);
+        slot_waiting.push(false);
+    }
+}
+
+fn coro_bump_epoch(slot_epoch: i64[>..]&, slot_waiting: bool[>..]&, slot: i64) -> i64 {
+    coro_ensure_slot(slot_epoch, slot_waiting, slot);
+    var ep = slot_epoch[slot] + 1;
+    if ep >= CORO_EPOCH_MASK { ep = 1; }
+    slot_epoch[slot] = ep;
+    slot_waiting[slot] = false;
+    return ep;
+}
+
 // Multi-threaded Tokio-style coroutine worker loop with zero-polling event-driven
-// wakers: idle workers sleep at 0% CPU until an exact timer, handoff, or sync
-// wakeup fires.
+// wakers and ABA-free epoch-checked timeout combinators: idle workers sleep at
+// 0% CPU until an exact timer, handoff, or sync wakeup fires.
 // `F(frame: T&, ev: Event) -> PollStep` resumes the coroutine frame and
 // returns `PollStep { wait, suspended }`.
 fn coro_worker_loop<T, F>(rt: CoroRuntime, worker_id: i64) {
     var pool: slot_pool<T> = slot_pool<T> { .. };
+    var slot_epoch: i64[>..] = [];
+    var slot_waiting: bool[>..] = [];
     var ready: CoroReadyItem[>..<] = [];
     var ready_head: i64 = 0;
     var lifo_slot: i64 = -1;
@@ -292,13 +364,23 @@ fn coro_worker_loop<T, F>(rt: CoroRuntime, worker_id: i64) {
     loop {
         tick++;
 
-        // 1. Fire due local timers.
+        // 1. Fire due local timers & discard obsolete timers cancelled by sync wakeups.
         if timers.len > 0 {
             let now = now_ns();
             var i: i64 = 0;
             while i < timers.len {
-                if timers[i].deadline_ns <= now {
-                    ready.push(CoroReadyItem { slot: timers[i].slot, ev: Event.Timeout });
+                let t = timers[i];
+                let stale = t.slot < 0 || t.slot >= slot_epoch.len ||
+                            !slot_waiting[t.slot] || slot_epoch[t.slot] != t.epoch;
+                if stale {
+                    let last = timers.pop();
+                    if i < timers.len { timers[i] = last; }
+                } else if t.deadline_ns <= now {
+                    coro_bump_epoch(slot_epoch, slot_waiting, t.slot);
+                    if t.has_sync_waiter && active_waiters > 0 {
+                        active_waiters--;
+                    }
+                    ready.push(CoroReadyItem { slot: t.slot, ev: Event.Timeout });
                     let last = timers.pop();
                     if i < timers.len { timers[i] = last; }
                 } else {
@@ -308,11 +390,17 @@ fn coro_worker_loop<T, F>(rt: CoroRuntime, worker_id: i64) {
         }
 
         // 2. Drain event-driven woken slots signaled directly by C sync primitives.
-        var wslot: i64 = -1;
+        //    Verify packed (slot << 32 | epoch) to drop stale wakeups after timeouts.
+        var wtok: i64 = -1;
         var wreason: i64 = 0;
-        while baguio_coro_pop_woken(rt.handle, worker_id, wslot, wreason) {
-            if active_waiters > 0 { active_waiters--; }
-            ready.push(CoroReadyItem { slot: wslot, ev: coro_event_from_reason(wreason) });
+        while baguio_coro_pop_woken(rt.handle, worker_id, wtok, wreason) {
+            let s = coro_token_slot(wtok);
+            let ep = coro_token_epoch(wtok);
+            if s >= 0 && s < slot_epoch.len && slot_waiting[s] && slot_epoch[s] == ep {
+                coro_bump_epoch(slot_epoch, slot_waiting, s);
+                if active_waiters > 0 { active_waiters--; }
+                ready.push(CoroReadyItem { slot: s, ev: coro_event_from_reason(wreason) });
+            }
         }
 
         // Compact ready queue when head passes half or empties.
@@ -337,6 +425,7 @@ fn coro_worker_loop<T, F>(rt: CoroRuntime, worker_id: i64) {
             while moved < to_move && ready_head < ready.len {
                 let item = ready[ready_head];
                 ready_head++;
+                coro_bump_epoch(slot_epoch, slot_waiting, item.slot);
                 qput(CoroEnvelope<T> { coord: rt.handle, ev: item.ev, frame: pool.items[item.slot] });
                 pool.free(item.slot);
                 moved++;
@@ -360,6 +449,7 @@ fn coro_worker_loop<T, F>(rt: CoroRuntime, worker_id: i64) {
                 if env.coord == rt.handle {
                     baguio_coro_handoff_taken(rt.handle, 1);
                     cur_slot = pool.alloc_index(env.frame);
+                    coro_bump_epoch(slot_epoch, slot_waiting, cur_slot);
                     cur_ev = env.ev;
                 } else {
                     qput(env);
@@ -400,6 +490,7 @@ fn coro_worker_loop<T, F>(rt: CoroRuntime, worker_id: i64) {
                 }
                 baguio_coro_handoff_taken(rt.handle, 1);
                 let s = pool.alloc_index(env.frame);
+                coro_bump_epoch(slot_epoch, slot_waiting, s);
                 if cur_slot < 0 {
                     cur_slot = s;
                     cur_ev = env.ev;
@@ -419,6 +510,7 @@ fn coro_worker_loop<T, F>(rt: CoroRuntime, worker_id: i64) {
             let step = F(pool.items[cur_slot], cur_ev);
             let w = step.wait;
             if !step.suspended {
+                coro_bump_epoch(slot_epoch, slot_waiting, cur_slot);
                 pool.free(cur_slot);
                 baguio_coro_task_done(rt.handle);
             } else {
@@ -427,81 +519,229 @@ fn coro_worker_loop<T, F>(rt: CoroRuntime, worker_id: i64) {
                         ready.push(CoroReadyItem { slot: cur_slot, ev: Event.Ready });
                     },
                     SleepNs s => {
-                        timers.push(CoroTimerItem { deadline_ns: now_ns() + s.ns, slot: cur_slot });
+                        let ep = coro_bump_epoch(slot_epoch, slot_waiting, cur_slot);
+                        slot_waiting[cur_slot] = true;
+                        timers.push(CoroTimerItem {
+                            deadline_ns: now_ns() + s.ns,
+                            slot: cur_slot,
+                            epoch: ep,
+                            has_sync_waiter: false,
+                        });
                     },
                     SleepMs s => {
-                        timers.push(CoroTimerItem { deadline_ns: now_ns() + s.ms * NS_PER_MS, slot: cur_slot });
+                        let ep = coro_bump_epoch(slot_epoch, slot_waiting, cur_slot);
+                        slot_waiting[cur_slot] = true;
+                        timers.push(CoroTimerItem {
+                            deadline_ns: now_ns() + s.ms * NS_PER_MS,
+                            slot: cur_slot,
+                            epoch: ep,
+                            has_sync_waiter: false,
+                        });
+                    },
+                    SleepUntil s => {
+                        if s.deadline_ns <= now_ns() {
+                            ready.push(CoroReadyItem { slot: cur_slot, ev: Event.Timeout });
+                        } else {
+                            let ep = coro_bump_epoch(slot_epoch, slot_waiting, cur_slot);
+                            slot_waiting[cur_slot] = true;
+                            timers.push(CoroTimerItem {
+                                deadline_ns: s.deadline_ns,
+                                slot: cur_slot,
+                                epoch: ep,
+                                has_sync_waiter: false,
+                            });
+                        }
                     },
                     ChannelRecv r => {
-                        let rc = baguio_chan_register_recv_coro_waker(r.ch.handle, rt.handle, worker_id, cur_slot);
+                        let ep = coro_bump_epoch(slot_epoch, slot_waiting, cur_slot);
+                        slot_waiting[cur_slot] = true;
+                        let tok = coro_pack_token(cur_slot, ep);
+                        let rc = baguio_chan_register_recv_coro_waker(r.ch.handle, rt.handle, worker_id, tok);
                         if rc == CORO_WAIT_PARKED {
                             active_waiters++;
                         } else {
+                            slot_waiting[cur_slot] = false;
                             ready.push(CoroReadyItem { slot: cur_slot, ev: coro_event_from_wait_rc(rc) });
                         }
                     },
                     ChannelSend s => {
-                        let rc = baguio_chan_register_send_coro_waker(s.ch.handle, rt.handle, worker_id, cur_slot);
+                        let ep = coro_bump_epoch(slot_epoch, slot_waiting, cur_slot);
+                        slot_waiting[cur_slot] = true;
+                        let tok = coro_pack_token(cur_slot, ep);
+                        let rc = baguio_chan_register_send_coro_waker(s.ch.handle, rt.handle, worker_id, tok);
                         if rc == CORO_WAIT_PARKED {
                             active_waiters++;
                         } else {
+                            slot_waiting[cur_slot] = false;
                             ready.push(CoroReadyItem { slot: cur_slot, ev: coro_event_from_wait_rc(rc) });
                         }
                     },
                     Notify n => {
-                        let rc = baguio_notify_register_coro_waker(n.notify.handle, rt.handle, worker_id, cur_slot);
+                        let ep = coro_bump_epoch(slot_epoch, slot_waiting, cur_slot);
+                        slot_waiting[cur_slot] = true;
+                        let tok = coro_pack_token(cur_slot, ep);
+                        let rc = baguio_notify_register_coro_waker(n.notify.handle, rt.handle, worker_id, tok);
                         if rc == CORO_WAIT_PARKED {
                             active_waiters++;
                         } else {
+                            slot_waiting[cur_slot] = false;
                             ready.push(CoroReadyItem { slot: cur_slot, ev: coro_event_from_wait_rc(rc) });
                         }
                     },
                     Semaphore sm => {
-                        let rc = baguio_sem_register_coro_waker(sm.sem.handle, rt.handle, worker_id, cur_slot, sm.permits);
+                        let ep = coro_bump_epoch(slot_epoch, slot_waiting, cur_slot);
+                        slot_waiting[cur_slot] = true;
+                        let tok = coro_pack_token(cur_slot, ep);
+                        let rc = baguio_sem_register_coro_waker(sm.sem.handle, rt.handle, worker_id, tok, sm.permits);
                         if rc == CORO_WAIT_PARKED {
                             active_waiters++;
                         } else {
+                            slot_waiting[cur_slot] = false;
                             ready.push(CoroReadyItem { slot: cur_slot, ev: coro_event_from_wait_rc(rc) });
                         }
                     },
                     Oneshot o => {
-                        let rc = baguio_oneshot_register_coro_waker(o.os.handle, rt.handle, worker_id, cur_slot);
+                        let ep = coro_bump_epoch(slot_epoch, slot_waiting, cur_slot);
+                        slot_waiting[cur_slot] = true;
+                        let tok = coro_pack_token(cur_slot, ep);
+                        let rc = baguio_oneshot_register_coro_waker(o.os.handle, rt.handle, worker_id, tok);
                         if rc == CORO_WAIT_PARKED {
                             active_waiters++;
                         } else {
+                            slot_waiting[cur_slot] = false;
                             ready.push(CoroReadyItem { slot: cur_slot, ev: coro_event_from_wait_rc(rc) });
                         }
                     },
                     Cancelled c => {
-                        let rc = baguio_cancel_token_register_coro_waker(c.token.handle, rt.handle, worker_id, cur_slot);
+                        let ep = coro_bump_epoch(slot_epoch, slot_waiting, cur_slot);
+                        slot_waiting[cur_slot] = true;
+                        let tok = coro_pack_token(cur_slot, ep);
+                        let rc = baguio_cancel_token_register_coro_waker(c.token.handle, rt.handle, worker_id, tok);
                         if rc == CORO_WAIT_PARKED {
                             active_waiters++;
                         } else {
+                            slot_waiting[cur_slot] = false;
                             ready.push(CoroReadyItem { slot: cur_slot, ev: coro_event_from_wait_rc(rc) });
                         }
                     },
                     TaskTracker tr => {
-                        let rc = baguio_tracker_register_coro_waker(tr.tracker.handle, rt.handle, worker_id, cur_slot);
+                        let ep = coro_bump_epoch(slot_epoch, slot_waiting, cur_slot);
+                        slot_waiting[cur_slot] = true;
+                        let tok = coro_pack_token(cur_slot, ep);
+                        let rc = baguio_tracker_register_coro_waker(tr.tracker.handle, rt.handle, worker_id, tok);
                         if rc == CORO_WAIT_PARKED {
                             active_waiters++;
                         } else {
+                            slot_waiting[cur_slot] = false;
                             ready.push(CoroReadyItem { slot: cur_slot, ev: coro_event_from_wait_rc(rc) });
                         }
                     },
                     JoinSet js => {
-                        let rc = baguio_join_set_register_coro_waker(js.js.handle, rt.handle, worker_id, cur_slot);
+                        let ep = coro_bump_epoch(slot_epoch, slot_waiting, cur_slot);
+                        slot_waiting[cur_slot] = true;
+                        let tok = coro_pack_token(cur_slot, ep);
+                        let rc = baguio_join_set_register_coro_waker(js.js.handle, rt.handle, worker_id, tok);
                         if rc == CORO_WAIT_PARKED {
                             active_waiters++;
                         } else {
+                            slot_waiting[cur_slot] = false;
                             ready.push(CoroReadyItem { slot: cur_slot, ev: coro_event_from_wait_rc(rc) });
                         }
                     },
                     Join j => {
-                        let rc = baguio_join_register_coro_waker(j.handle.rt, j.handle.task_id, rt.handle, worker_id, cur_slot);
+                        let ep = coro_bump_epoch(slot_epoch, slot_waiting, cur_slot);
+                        slot_waiting[cur_slot] = true;
+                        let tok = coro_pack_token(cur_slot, ep);
+                        let rc = baguio_join_register_coro_waker(j.handle.rt, j.handle.task_id, rt.handle, worker_id, tok);
                         if rc == CORO_WAIT_PARKED {
                             active_waiters++;
                         } else {
+                            slot_waiting[cur_slot] = false;
                             ready.push(CoroReadyItem { slot: cur_slot, ev: coro_event_from_wait_rc(rc) });
+                        }
+                    },
+                    TimeoutRecv tr => {
+                        let ep = coro_bump_epoch(slot_epoch, slot_waiting, cur_slot);
+                        slot_waiting[cur_slot] = true;
+                        let tok = coro_pack_token(cur_slot, ep);
+                        let rc = baguio_chan_register_recv_coro_waker(tr.ch.handle, rt.handle, worker_id, tok);
+                        if rc != CORO_WAIT_PARKED {
+                            slot_waiting[cur_slot] = false;
+                            ready.push(CoroReadyItem { slot: cur_slot, ev: coro_event_from_wait_rc(rc) });
+                        } else if tr.deadline_ns <= now_ns() {
+                            coro_bump_epoch(slot_epoch, slot_waiting, cur_slot);
+                            ready.push(CoroReadyItem { slot: cur_slot, ev: Event.Timeout });
+                        } else {
+                            active_waiters++;
+                            timers.push(CoroTimerItem {
+                                deadline_ns: tr.deadline_ns,
+                                slot: cur_slot,
+                                epoch: ep,
+                                has_sync_waiter: true,
+                            });
+                        }
+                    },
+                    TimeoutNotify tn => {
+                        let ep = coro_bump_epoch(slot_epoch, slot_waiting, cur_slot);
+                        slot_waiting[cur_slot] = true;
+                        let tok = coro_pack_token(cur_slot, ep);
+                        let rc = baguio_notify_register_coro_waker(tn.notify.handle, rt.handle, worker_id, tok);
+                        if rc != CORO_WAIT_PARKED {
+                            slot_waiting[cur_slot] = false;
+                            ready.push(CoroReadyItem { slot: cur_slot, ev: coro_event_from_wait_rc(rc) });
+                        } else if tn.deadline_ns <= now_ns() {
+                            coro_bump_epoch(slot_epoch, slot_waiting, cur_slot);
+                            ready.push(CoroReadyItem { slot: cur_slot, ev: Event.Timeout });
+                        } else {
+                            active_waiters++;
+                            timers.push(CoroTimerItem {
+                                deadline_ns: tn.deadline_ns,
+                                slot: cur_slot,
+                                epoch: ep,
+                                has_sync_waiter: true,
+                            });
+                        }
+                    },
+                    TimeoutOneshot to => {
+                        let ep = coro_bump_epoch(slot_epoch, slot_waiting, cur_slot);
+                        slot_waiting[cur_slot] = true;
+                        let tok = coro_pack_token(cur_slot, ep);
+                        let rc = baguio_oneshot_register_coro_waker(to.os.handle, rt.handle, worker_id, tok);
+                        if rc != CORO_WAIT_PARKED {
+                            slot_waiting[cur_slot] = false;
+                            ready.push(CoroReadyItem { slot: cur_slot, ev: coro_event_from_wait_rc(rc) });
+                        } else if to.deadline_ns <= now_ns() {
+                            coro_bump_epoch(slot_epoch, slot_waiting, cur_slot);
+                            ready.push(CoroReadyItem { slot: cur_slot, ev: Event.Timeout });
+                        } else {
+                            active_waiters++;
+                            timers.push(CoroTimerItem {
+                                deadline_ns: to.deadline_ns,
+                                slot: cur_slot,
+                                epoch: ep,
+                                has_sync_waiter: true,
+                            });
+                        }
+                    },
+                    TimeoutJoin tj => {
+                        let ep = coro_bump_epoch(slot_epoch, slot_waiting, cur_slot);
+                        slot_waiting[cur_slot] = true;
+                        let tok = coro_pack_token(cur_slot, ep);
+                        let rc = baguio_join_register_coro_waker(tj.handle.rt, tj.handle.task_id, rt.handle, worker_id, tok);
+                        if rc != CORO_WAIT_PARKED {
+                            slot_waiting[cur_slot] = false;
+                            ready.push(CoroReadyItem { slot: cur_slot, ev: coro_event_from_wait_rc(rc) });
+                        } else if tj.deadline_ns <= now_ns() {
+                            coro_bump_epoch(slot_epoch, slot_waiting, cur_slot);
+                            ready.push(CoroReadyItem { slot: cur_slot, ev: Event.Timeout });
+                        } else {
+                            active_waiters++;
+                            timers.push(CoroTimerItem {
+                                deadline_ns: tj.deadline_ns,
+                                slot: cur_slot,
+                                epoch: ep,
+                                has_sync_waiter: true,
+                            });
                         }
                     },
                 }
@@ -509,11 +749,13 @@ fn coro_worker_loop<T, F>(rt: CoroRuntime, worker_id: i64) {
             continue;
         }
 
-        // 6. Nothing ready right now: compute earliest local timer deadline and park
-        //    at 0% CPU (no polling timeout!) until a timer, sync event, handoff, or shutdown fires.
+        // 6. Nothing ready right now: compute earliest active local timer deadline
+        //    and park at 0% CPU until a timer, sync event, handoff, or shutdown fires.
         var next_dl: i64 = 0;
         for t in timers {
-            if next_dl == 0 || t.deadline_ns < next_dl {
+            let alive_timer = t.slot >= 0 && t.slot < slot_epoch.len &&
+                              slot_waiting[t.slot] && slot_epoch[t.slot] == t.epoch;
+            if alive_timer && (next_dl == 0 || t.deadline_ns < next_dl) {
                 next_dl = t.deadline_ns;
             }
         }

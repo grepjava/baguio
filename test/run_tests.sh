@@ -16,6 +16,7 @@ TESTS=(
     test_lifecycle
     test_coro_wakers
     test_blocking_pool
+    test_timer_wheel
 )
 
 BUILT_BINS=()

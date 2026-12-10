@@ -1,6 +1,6 @@
 /* baguio_internal.h — Shared internal C11 structures and helpers across
  * baguio's C runtime modules (scheduler, sync, structured task lifecycle,
- * and dedicated blocking thread pool).
+ * dedicated blocking thread pool, and O(1) hierarchical timing wheel).
  */
 
 #ifndef BAGUIO_INTERNAL_H
@@ -311,6 +311,7 @@ static inline uint32_t tid_slot(uint64_t id) { return (uint32_t)(id & 0xFFFFFFFF
 struct bg_join_set;
 struct bg_tracker;
 struct bg_blocking_pool;
+struct bg_timer_wheel;
 typedef struct bg_runtime bg_runtime_t;
 
 typedef struct bg_task {
@@ -338,7 +339,10 @@ typedef struct bg_task {
 bg_runtime_t            *bg_rt_from_handle(uint64_t rt_handle);
 bg_task_t               *bg_rt_get_task(bg_runtime_t *rt, uint64_t task_id);
 struct bg_blocking_pool *bg_rt_get_blocking_pool(bg_runtime_t *rt);
+struct bg_timer_wheel   *bg_rt_get_timer_wheel(bg_runtime_t *rt);
 int64_t                  bg_rt_tasks_in_flight(bg_runtime_t *rt);
+void                     bg_rt_unpark_one(bg_runtime_t *rt, bool force);
+void                     bg_rt_record_timers_fired(bg_runtime_t *rt, int64_t count);
 uint64_t                 bg_rt_alloc_blocking_task(bg_runtime_t *rt, int64_t from_worker,
                                                    uint64_t tag, int64_t arg0, int64_t arg1,
                                                    const uint8_t *bytes_data, int64_t bytes_len,
@@ -361,5 +365,14 @@ void bg_blocking_pool_metrics(struct bg_blocking_pool *bp,
                               int64_t *threads_alive_out,
                               int64_t *threads_idle_out,
                               int64_t *queue_depth_out);
+
+/* O(1) 6-level hierarchical hashed timing wheel (implemented in src/baguio_timer.c) */
+struct bg_timer_wheel *bg_timer_wheel_create(bg_runtime_t *rt, bool start_paused);
+void                   bg_timer_wheel_destroy(struct bg_timer_wheel *tw);
+int64_t                bg_timer_wheel_now_ns(struct bg_timer_wheel *tw);
+bool                   bg_timer_wheel_is_paused(struct bg_timer_wheel *tw);
+bool                   bg_timer_wheel_auto_advance(struct bg_timer_wheel *tw);
+int64_t                bg_timer_wheel_next_deadline_ns(struct bg_timer_wheel *tw);
+bool                   bg_timer_wheel_try_auto_advance(struct bg_timer_wheel *tw, int64_t target_ns);
 
 #endif /* BAGUIO_INTERNAL_H */

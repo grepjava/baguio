@@ -9,7 +9,8 @@
  *     ticks (default 61) with adaptive batch popping.
  *   - Idle / Searching / Parking coordinator with searching throttle
  *     (<= num_workers / 2), cascade unparking, and randomized victim stealing.
- *   - Integrated monotonic min-heap timer wheel driving timed worker parking.
+ *   - O(1) 6-level hierarchical hashed timing wheel with occupancy bitmasks,
+ *     generation-checked timer slab, and deterministic paused/mock clock.
  *   - Generation-tagged task slab with 2-bit refcount (REF_SCHEDULER |
  *     REF_JOIN_HANDLE) and per-worker / global freelists for unbounded uptime.
  *   - Race-free bitflag task state machine (RUNNING | NOTIFIED | COMPLETE | CANCELLED)
@@ -52,6 +53,7 @@ typedef struct {
     int64_t coop_budget;            /* default cooperative poll budget per turn (default 128) */
     int64_t max_blocking_threads;   /* <= 0 means default (512) */
     int64_t blocking_keep_alive_ms; /* <= 0 means default (10000 ms) */
+    int64_t start_paused;           /* non-zero starts with paused mock clock (default 0) */
 } baguio_config_t;
 
 /* Popped task descriptor returned to a worker (all 8-byte fields, packed). */
@@ -219,13 +221,20 @@ int64_t  baguio_block_in_place_enter(uint64_t rt_handle, int64_t worker_id);
 void     baguio_block_in_place_exit(uint64_t rt_handle, int64_t worker_id);
 
 /* --------------------------------------------------------------------------
- * Integrated monotonic clock & timer driver
+ * O(1) 6-Level Hierarchical Timing Wheel & Deterministic Mock Clock
  * -------------------------------------------------------------------------- */
 int64_t  baguio_clock_ns(void);
+int64_t  baguio_rt_now_ns(uint64_t rt_handle);
+void     baguio_time_pause(uint64_t rt_handle);
+void     baguio_time_resume(uint64_t rt_handle);
+void     baguio_time_set_auto_advance(uint64_t rt_handle, bool enabled);
+bool     baguio_time_is_paused(uint64_t rt_handle);
+int64_t  baguio_time_advance_ns(uint64_t rt_handle, int64_t delta_ns);
 uint64_t baguio_timer_after_ns(uint64_t rt_handle, int64_t delay_ns, uint64_t task_id);
 uint64_t baguio_timer_at_ns(uint64_t rt_handle, int64_t deadline_ns, uint64_t task_id);
 bool     baguio_timer_cancel(uint64_t rt_handle, uint64_t timer_id);
 int64_t  baguio_timer_fire_due(uint64_t rt_handle, int64_t from_worker);
+int64_t  baguio_timer_active_count(uint64_t rt_handle);
 
 /* --------------------------------------------------------------------------
  * Structured Task Lifecycle Primitives: CancellationToken, JoinSet, TaskTracker

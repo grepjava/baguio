@@ -176,67 +176,6 @@ static uint64_t local_queue_steal_into(bg_local_queue_t *src, bg_local_queue_t *
 }
 
 /* ==========================================================================
- * Timer Min-Heap
- * ========================================================================== */
-
-typedef struct {
-    int64_t  deadline_ns;
-    uint64_t timer_id;
-    uint64_t task_id;
-    bool     cancelled;
-} bg_timer_entry_t;
-
-typedef struct {
-    bg_mutex_t        mu;
-    bg_timer_entry_t *heap;
-    int64_t           len;
-    int64_t           cap;
-    uint64_t          next_id;
-} bg_timer_wheel_t;
-
-static void timer_wheel_init(bg_timer_wheel_t *tw) {
-    bg_mutex_init(&tw->mu);
-    tw->heap    = NULL;
-    tw->len     = 0;
-    tw->cap     = 0;
-    tw->next_id = 1;
-}
-
-static void timer_wheel_destroy(bg_timer_wheel_t *tw) {
-    bg_mutex_destroy(&tw->mu);
-    free(tw->heap);
-    tw->heap = NULL;
-    tw->len  = 0;
-    tw->cap  = 0;
-}
-
-static void timer_sift_up(bg_timer_entry_t *h, int64_t i) {
-    while (i > 0) {
-        int64_t p = (i - 1) / 2;
-        if (h[p].deadline_ns <= h[i].deadline_ns) break;
-        bg_timer_entry_t tmp = h[p];
-        h[p] = h[i];
-        h[i] = tmp;
-        i = p;
-    }
-}
-
-static void timer_sift_down(bg_timer_entry_t *h, int64_t len, int64_t i) {
-    for (;;) {
-        int64_t l = 2 * i + 1;
-        int64_t r = 2 * i + 2;
-        int64_t smallest = i;
-        if (l < len && h[l].deadline_ns < h[smallest].deadline_ns) smallest = l;
-        if (r < len && h[r].deadline_ns < h[smallest].deadline_ns) smallest = r;
-        if (smallest == i) break;
-        bg_timer_entry_t tmp = h[i];
-        h[i] = h[smallest];
-        h[smallest] = tmp;
-        i = smallest;
-    }
-}
-
-/* ==========================================================================
  * Worker & Runtime Structures
  * ========================================================================== */
 
@@ -310,8 +249,8 @@ struct bg_runtime {
     _Atomic int64_t   slab_slots_allocated;
     _Atomic int64_t   tasks_recycled;
 
-    /* Integrated timer wheel */
-    bg_timer_wheel_t timers;
+    /* Integrated O(1) 6-level hierarchical timing wheel */
+    struct bg_timer_wheel *timers;
 
     /* Dedicated blocking thread pool */
     struct bg_blocking_pool *blocking;
@@ -350,8 +289,18 @@ struct bg_blocking_pool *bg_rt_get_blocking_pool(bg_runtime_t *rt) {
     return rt ? rt->blocking : NULL;
 }
 
+struct bg_timer_wheel *bg_rt_get_timer_wheel(bg_runtime_t *rt) {
+    return rt ? rt->timers : NULL;
+}
+
 int64_t bg_rt_tasks_in_flight(bg_runtime_t *rt) {
     return rt ? atomic_load_explicit(&rt->tasks_in_flight, memory_order_acquire) : 0;
+}
+
+void bg_rt_record_timers_fired(bg_runtime_t *rt, int64_t count) {
+    if (rt && count > 0) {
+        atomic_fetch_add_explicit(&rt->timers_fired, count, memory_order_relaxed);
+    }
 }
 
 /* ==========================================================================
@@ -788,118 +737,9 @@ static void rt_schedule_task(bg_runtime_t *rt, int64_t from_worker, uint64_t tas
     }
 }
 
-/* ==========================================================================
- * Timer Helpers
- * ========================================================================== */
-
-static int64_t rt_next_timer_deadline(bg_runtime_t *rt) {
-    int64_t deadline = 0;
-    bg_mutex_lock(&rt->timers.mu);
-    while (rt->timers.len > 0 && rt->timers.heap[0].cancelled) {
-        rt->timers.len--;
-        if (rt->timers.len > 0) {
-            rt->timers.heap[0] = rt->timers.heap[rt->timers.len];
-            timer_sift_down(rt->timers.heap, rt->timers.len, 0);
-        }
-    }
-    if (rt->timers.len > 0) {
-        deadline = rt->timers.heap[0].deadline_ns;
-    }
-    bg_mutex_unlock(&rt->timers.mu);
-    return deadline;
-}
-
-int64_t baguio_timer_fire_due(uint64_t rt_handle, int64_t from_worker) {
-    bg_runtime_t *rt = bg_rt_from_handle(rt_handle);
-    if (!rt) return 0;
-
-    int64_t now = baguio_clock_ns();
-    uint64_t due_tasks[64];
-    int64_t total_fired = 0;
-
-    for (;;) {
-        int64_t batch = 0;
-        bg_mutex_lock(&rt->timers.mu);
-        while (rt->timers.len > 0 && batch < 64) {
-            bg_timer_entry_t top = rt->timers.heap[0];
-            if (top.cancelled) {
-                rt->timers.len--;
-                if (rt->timers.len > 0) {
-                    rt->timers.heap[0] = rt->timers.heap[rt->timers.len];
-                    timer_sift_down(rt->timers.heap, rt->timers.len, 0);
-                }
-                continue;
-            }
-            if (top.deadline_ns > now) break;
-            due_tasks[batch++] = top.task_id;
-            rt->timers.len--;
-            if (rt->timers.len > 0) {
-                rt->timers.heap[0] = rt->timers.heap[rt->timers.len];
-                timer_sift_down(rt->timers.heap, rt->timers.len, 0);
-            }
-        }
-        bg_mutex_unlock(&rt->timers.mu);
-
-        if (batch == 0) break;
-        for (int64_t i = 0; i < batch; i++) {
-            if (due_tasks[i] != 0) {
-                baguio_task_wake(rt_handle, from_worker, due_tasks[i], BAGUIO_WAKE_TIMEOUT);
-            }
-        }
-        atomic_fetch_add_explicit(&rt->timers_fired, batch, memory_order_relaxed);
-        total_fired += batch;
-    }
-
-    return total_fired;
-}
-
-uint64_t baguio_timer_at_ns(uint64_t rt_handle, int64_t deadline_ns, uint64_t task_id) {
-    bg_runtime_t *rt = bg_rt_from_handle(rt_handle);
-    if (!rt) return 0;
-
-    bg_mutex_lock(&rt->timers.mu);
-    if (rt->timers.len == rt->timers.cap) {
-        int64_t new_cap = rt->timers.cap ? rt->timers.cap * 2 : 64;
-        bg_timer_entry_t *p = (bg_timer_entry_t *)realloc(rt->timers.heap, (size_t)new_cap * sizeof(bg_timer_entry_t));
-        if (!p) abort();
-        rt->timers.heap = p;
-        rt->timers.cap  = new_cap;
-    }
-    bool earlier = (rt->timers.len == 0) || (deadline_ns < rt->timers.heap[0].deadline_ns);
-    uint64_t id = rt->timers.next_id++;
-    int64_t idx = rt->timers.len++;
-    rt->timers.heap[idx].deadline_ns = deadline_ns;
-    rt->timers.heap[idx].timer_id    = id;
-    rt->timers.heap[idx].task_id     = task_id;
-    rt->timers.heap[idx].cancelled   = false;
-    timer_sift_up(rt->timers.heap, idx);
-    bg_mutex_unlock(&rt->timers.mu);
-
-    if (earlier) {
-        rt_unpark_one(rt, true);
-    }
-    return id;
-}
-
-uint64_t baguio_timer_after_ns(uint64_t rt_handle, int64_t delay_ns, uint64_t task_id) {
-    if (delay_ns < 0) delay_ns = 0;
-    return baguio_timer_at_ns(rt_handle, baguio_clock_ns() + delay_ns, task_id);
-}
-
-bool baguio_timer_cancel(uint64_t rt_handle, uint64_t timer_id) {
-    bg_runtime_t *rt = bg_rt_from_handle(rt_handle);
-    if (!rt || timer_id == 0) return false;
-    bool found = false;
-    bg_mutex_lock(&rt->timers.mu);
-    for (int64_t i = 0; i < rt->timers.len; i++) {
-        if (rt->timers.heap[i].timer_id == timer_id && !rt->timers.heap[i].cancelled) {
-            rt->timers.heap[i].cancelled = true;
-            found = true;
-            break;
-        }
-    }
-    bg_mutex_unlock(&rt->timers.mu);
-    return found;
+/* Cross-TU unpark helper used by src/baguio_timer.c. */
+void bg_rt_unpark_one(bg_runtime_t *rt, bool force) {
+    if (rt) rt_unpark_one(rt, force);
 }
 
 /* ==========================================================================
@@ -974,7 +814,7 @@ static uint64_t rt_create_impl(const baguio_config_t *cfg, bool current_thread) 
     atomic_init(&rt->slab_slots_allocated, 0);
     atomic_init(&rt->tasks_recycled, 0);
 
-    timer_wheel_init(&rt->timers);
+    rt->timers = bg_timer_wheel_create(rt, (cfg && cfg->start_paused != 0));
 
     int64_t max_blk = (cfg && cfg->max_blocking_threads > 0) ? cfg->max_blocking_threads : 512;
     int64_t ka_ms   = (cfg && cfg->blocking_keep_alive_ms > 0) ? cfg->blocking_keep_alive_ms : 10000;
@@ -1015,7 +855,10 @@ void baguio_rt_destroy(uint64_t rt_handle) {
         rt->blocking = NULL;
     }
 
-    timer_wheel_destroy(&rt->timers);
+    if (rt->timers) {
+        bg_timer_wheel_destroy(rt->timers);
+        rt->timers = NULL;
+    }
 
     for (int64_t c = 0; c < rt->num_chunks; c++) {
         bg_task_t *arr = atomic_load_explicit(&rt->chunks[c], memory_order_relaxed);
@@ -1422,20 +1265,34 @@ static bool rt_worker_next_impl(uint64_t rt_handle, int64_t worker_id,
         atomic_fetch_add_explicit(&rt->parked_count, 1, memory_order_seq_cst);
         atomic_fetch_sub_explicit(&rt->idle_state, 1ULL << 32, memory_order_acq_rel);
 
-        int64_t next_dl = rt_next_timer_deadline(rt);
+        int64_t cur_now = bg_timer_wheel_now_ns(rt->timers);
+        int64_t next_dl = bg_timer_wheel_next_deadline_ns(rt->timers);
         bool has_work = (w->lifo_slot != 0) ||
                         (atomic_load_explicit(&rt->inject_len, memory_order_seq_cst) > 0) ||
                         rt_any_local_work(rt) ||
-                        (next_dl > 0 && next_dl <= baguio_clock_ns()) ||
+                        (next_dl > 0 && next_dl <= cur_now) ||
                         rt_watch_done(rt, watch_task_id, stop_when_idle);
 
         if (!has_work) {
-            atomic_fetch_add_explicit(&rt->park_count, 1, memory_order_relaxed);
-            atomic_fetch_add_explicit(&w->parks, 1, memory_order_relaxed);
-            if (next_dl > 0) {
-                bg_cond_timedwait_ns(&w->park_cv, &rt->park_mu, next_dl);
+            bool is_paused = bg_timer_wheel_is_paused(rt->timers);
+            if (is_paused &&
+                bg_timer_wheel_auto_advance(rt->timers) &&
+                next_dl > cur_now &&
+                rt->parked_top == rt->num_workers) {
+                /* Deterministic Tokio-style auto-advance: all workers are parked
+                 * with no runnable work, so jump mock clock directly to next_dl. */
+                bg_timer_wheel_try_auto_advance(rt->timers, next_dl);
             } else {
-                bg_cond_wait(&w->park_cv, &rt->park_mu);
+                atomic_fetch_add_explicit(&rt->park_count, 1, memory_order_relaxed);
+                atomic_fetch_add_explicit(&w->parks, 1, memory_order_relaxed);
+                if (!is_paused && next_dl > 0) {
+                    int64_t wait_ns = next_dl - cur_now;
+                    if (wait_ns > 0) {
+                        bg_cond_timedwait_ns(&w->park_cv, &rt->park_mu, baguio_clock_ns() + wait_ns);
+                    }
+                } else {
+                    bg_cond_wait(&w->park_cv, &rt->park_mu);
+                }
             }
         }
 

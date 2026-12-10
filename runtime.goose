@@ -38,6 +38,7 @@ struct Config {
     coop_budget: i64            = 128,   // Tokio default: cooperative budget per poll
     max_blocking_threads: i64   = 512,   // Tokio default: max blocking pool OS threads
     blocking_keep_alive_ms: i64 = 10000, // Tokio default: idle blocking thread keep-alive (ms)
+    start_paused: i64           = 0,     // non-zero starts runtime with paused mock clock
 }
 
 struct PoppedTask {
@@ -181,6 +182,7 @@ fn default_config() -> Config {
         coop_budget: 128,
         max_blocking_threads: 512,
         blocking_keep_alive_ms: 10000,
+        start_paused: 0,
     };
 }
 

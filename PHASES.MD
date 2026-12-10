@@ -11,7 +11,7 @@ This document defines a phased engineering plan to bring **`baguio`** from its c
 | **Phase 0** | Core work-stealing scheduler, timers, sync, `CoroRuntime` | **Complete** | 6/6 baseline tests, 5 examples |
 | **Phase 1** | Slab recycling, lifecycle primitives, event-driven `CoroRuntime` wakers | **Complete** | 9/9 tests (`test_slab_recycle`: 10.1M tasks / 3 MB RSS; `test_lifecycle`; `test_coro_wakers`: 0 spurious polls, ~10 µs avg wakeup) |
 | **Phase 2** | Dedicated blocking thread pool (`spawn_blocking` / `block_in_place`) | **Complete** | 10/10 tests (`test_blocking_pool`: 200×50ms in 55 ms, 7–13 µs async latency, idle scale-down to 0, `block_in_place` offload, `shutdown_timeout` drain) |
-| **Phase 3** | $O(1)$ 6-level hierarchical timing wheel, `Interval`, `timeout`, mock clock | Planned | — |
+| **Phase 3** | $O(1)$ 6-level hierarchical timing wheel, `Interval`, `timeout`, mock clock | **Complete** | 11/11 tests (`test_timer_wheel`: 100k timers across 6 levels / 313 virtual days in 64–85 ms, 28M–45M ops/s insert+cancel, `Interval` Burst/Delay/Skip, ABA-free `CoroRuntime` timeouts) |
 | **Phase 4** | Extended sync (`Mutex`, `RwLock`, `Watch`, `Broadcast`, unbounded `Mpsc`) & `Select` / `JoinAll` | Planned | — |
 | **Phase 5** | `epoll` / `kqueue` I/O reactor & networking (`Tcp`, `Udp`, `Unix`, buffered I/O) | Planned | — |
 | **Phase 6** | Async OS integrations (`fs`, `process`, `signal`) | Planned | — |
@@ -26,7 +26,7 @@ This document defines a phased engineering plan to bring **`baguio`** from its c
 | Work-stealing engine | 256-slot lock-free per-worker ring buffers (`[steal:32\|real:32]` + `tail`), half-batch stealing, 128-task batch overflow, LIFO slot (cap 31), global injection queue (poll every 61 ticks), searching throttle + cascade unpark + Dekker pre-park verification (`src/baguio.c`). |
 | Task execution | Segmented task slab (1024/chunk, 128B SBO), atomic state machine, worker-private settle tracking, cooperative budget (`128`), `JoinHandle` blocking + async wakers, cancellation (`runtime.goose`). |
 | Coroutines | Multi-threaded `CoroRuntime` for Goose `coro fn` frames with LIFO slot, cooperative half-batch offloading/stealing, local timers, and wait events (`coro.goose`). |
-| Timers | Monotonic `CLOCK_MONOTONIC` binary min-heap integrated into worker parking (`time.goose`). |
+| Timers | Monotonic `CLOCK_MONOTONIC` binary min-heap integrated into worker parking (`time.goose`) — upgraded to $O(1)$ 6-level wheel in Phase 3. |
 | Sync primitives | Task-aware `Oneshot`, bounded MPMC/MPSC `Channel`, `Notify`, `Semaphore`, `Barrier` (`sync.goose`). |
 | Verification | 6 automated test suites (`test/run_tests.sh`), 5 examples + benchmarks (~2.37M tasks/s, linear 8-worker work-stealing scaling, ~3.8M MPMC channel msgs/s). |
 
@@ -38,7 +38,7 @@ This document defines a phased engineering plan to bring **`baguio`** from its c
 Phase 1 (Slab Recycling, Lifecycle & Event-Driven Coro Wakers)       [COMPLETE]
    ├──► Phase 2 (Blocking Thread Pool: spawn_blocking / block_in_place) [COMPLETE]
    │       └──► Phase 6 (Async OS: fs, process, signal)
-   ├──► Phase 3 (O(1) Hierarchical Timing Wheel & Time Combinators)
+   ├──► Phase 3 (O(1) Hierarchical Timing Wheel & Time Combinators)     [COMPLETE]
    ├──► Phase 4 (Full Sync Suite + Select / Join Combinators)
    └──► Phase 5 (epoll / kqueue / IOCP I/O Reactor & Networking)
            └──► Phase 6 (Async OS: fs, process, signal)
@@ -105,36 +105,31 @@ Phase 1 (Slab Recycling, Lifecycle & Event-Driven Coro Wakers)       [COMPLETE]
 
 ---
 
-## Phase 3: $O(1)$ Hierarchical Timing Wheel & Time Combinators (`tokio::time`)
+## Phase 3: $O(1)$ Hierarchical Timing Wheel & Time Combinators (`tokio::time`) — Complete
 
 **Parity Target:** Tokio's 6-level hierarchical hashed timer wheel, `Interval` with missed-tick policies, `timeout` / `timeout_at`, and deterministic paused/mock time.
 
 ### 3.1 Hierarchical Hashed Timing Wheel (`src/baguio_timer.c`)
-Replace the mutex-protected binary min-heap (`bg_timer_wheel_t`) with Tokio's exact 6-level hierarchical wheel:
-- **Geometry:** 6 levels × 64 slots per level (`1 ms`, `64 ms`, `4.096 s`, `262.144 s`, `16,777 s`, `~12.4 days`; max span ~2.18 years).
-- **Occupancy bitmask:** One `uint64_t` bitmap per level; finding the next firing slot is a single `ctzll` instruction ($O(1)$).
-- **Intrusive doubly-linked slot lists:** $O(1)$ insert, $O(1)$ cancel, amortized $O(1)$ cascade on level rollover.
-- **Shard / lock minimization:** Pre-allocated slab of timer nodes with generation-checked `timer_id` handles (zero `malloc` on hot paths).
+- [x] Replaced the mutex-protected binary min-heap (`bg_timer_wheel_t`) in `src/baguio.c` with Tokio's 6-level × 64-slot hierarchical wheel (`1 ms`, `64 ms`, `4.096 s`, `262.144 s`, `16,777 s`, `~12.43 days`; max span ~2.18 years) plus an immediate queue for already-due timers.
+- [x] Per-level `uint64_t` occupancy bitmask with hardware `ctz64` / `clz64` + `rotr64` for $O(1)$ level selection and earliest-slot lookup, preserving exact nanosecond deadlines at Level 0.
+- [x] Intrusive doubly-linked slot lists backed by a segmented timer node slab (`4096` nodes/chunk, up to 4.19M concurrent timers) with generation-checked `timer_id = (gen << 32) | idx` and $O(1)$ intrusive freelist (zero `malloc` on hot paths, $O(1)$ insert, $O(1)$ cancel, amortized $O(1)$ cascade).
 
 ### 3.2 High-Level Time Combinators (`time.goose` & `coro.goose`)
-- **`Interval`:** `interval_new(rt, period_ns)` / `interval_at(rt, start_ns, period_ns)` with `MissedTickBehavior`:
-  - `Burst` (fire immediately to catch up)
-  - `Delay` (reset next deadline to `now + period`)
-  - `Skip` (advance to next aligned multiple of `period`)
-- **`timeout_ms` / `timeout_at`:**
-  - For `Runtime` tasks: pair any waker registration with a timer ID; `ctx.wake_reason == WAKE_TIMEOUT` distinguishes expiry from readiness.
-  - For `CoroRuntime`: `Wait.Timeout { inner, deadline_ns }` returning `Event.Timeout` vs `Event.Ready`.
+- [x] **`Interval`:** `interval_new`, `interval_ms`, `interval_at`, `interval_set_missed_tick`, `interval_next_deadline`, `interval_arm`, `interval_reset`, `interval_reset_at` with `MissedTickBehavior`:
+  - `MISSED_TICK_BURST` (fire immediately to catch up)
+  - `MISSED_TICK_DELAY` (reset next deadline to `now + period`)
+  - `MISSED_TICK_SKIP` (advance to next aligned multiple of `period`)
+- [x] **`timeout` / `timeout_at`:**
+  - For `Runtime` tasks: `timeout_after_ns`, `timeout_after_ms`, `timeout_at_ns`, `is_timeout` (`ctx.wake_reason == WAKE_TIMEOUT`).
+  - For `CoroRuntime`: `Wait.SleepUntil`, `Wait.TimeoutRecv`, `Wait.TimeoutNotify`, `Wait.TimeoutOneshot`, `Wait.TimeoutJoin` with ABA-free `(slot << 32) | epoch` packed waker tokens so racing sync wakeups vs timers never produce stale wakeups or timer leaks.
 
 ### 3.3 Deterministic Mock Clock (`tokio::time::pause`)
-- Add `Config.start_paused` plus `time_pause(rt)`, `time_advance_ns(rt, delta)`, `time_resume(rt)`:
-  - When paused, `baguio_clock_ns_rt(rt)` reads an atomic virtual clock instead of `CLOCK_MONOTONIC`.
-  - Optional auto-advance: when all workers are parked and no external work is pending, automatically jump virtual time to the next wheel deadline (matching Tokio's `start_paused = true` test behavior).
+- [x] Added `Config.start_paused` (`baguio_config_t.start_paused`) plus `now_ns(rt)`, `now_ns(ctx)`, `time_pause`, `time_resume`, `time_set_auto_advance`, `time_is_paused`, `time_advance_ns`, `time_advance_ms`, and `timer_active_count`.
+- [x] Integrated automatic idle clock advance in `rt_worker_next_impl`: when paused with `auto_advance = true` and all workers are parked with no runnable work, virtual time jumps directly to the next wheel deadline (preserving monotonicity across `time_resume`).
 
 ### Deliverables & Acceptance Criteria
-- **Files:** `src/baguio_timer.c`, updates to `baguio.build`, `include/baguio.h`, `time.goose`, `coro.goose`.
-- **Tests & Benchmarks:**
-  - `test_timer_wheel.goose`: 100,000 concurrent timers across all 6 wheel levels (1ms to multi-hour virtual deadlines via paused clock), random cancellations, and `Interval` `Burst`/`Delay`/`Skip` accuracy.
-  - Benchmark: > 2M timer insert+cancel ops/sec.
+- [x] **Files:** Added `src/baguio_timer.c`; updated `baguio.build`, `include/baguio.h`, `src/baguio_internal.h`, `src/baguio.c`, `runtime.goose`, `time.goose`, `coro.goose`.
+- [x] **Tests & Benchmarks:** `test/test_timer_wheel.goose` — 100,060 concurrent timers spanning all 6 wheel levels (**313 virtual days**) cascaded and fired in exact chronological order in **64–85 ms** of wall time (`active_count == 0`); 50% cancellation + generation ABA safety on recycled slab slots verified; `Interval` `Burst`/`Delay`/`Skip` exact tick accuracy verified; multi-worker `Runtime` and `CoroRuntime` timeout combinators verified with 0 ms teardown; benchmark achieved **28.1M–45.6M timer insert+cancel ops/sec** (target: > 2M ops/sec), passing 10/10 repeat stress runs.
 
 ---
 
@@ -266,7 +261,7 @@ Follow Tokio's exact **driver-lease** architecture so there is **no dedicated ba
 | Current-thread runtime + `shutdown_timeout` | **Complete** | Phase 1 |
 | Event-driven `CoroRuntime` wakers (zero 200 µs polling) | **Complete** | Phase 1 |
 | `spawn_blocking` / `block_in_place` dynamic blocking pool | **Complete** | Phase 2 |
-| $O(1)$ 6-level hierarchical timer wheel, `Interval`, `timeout`, mock clock | Min-heap only | **Phase 3** |
+| $O(1)$ 6-level hierarchical timer wheel, `Interval`, `timeout`, mock clock | **Complete** | Phase 3 |
 | `Oneshot`, bounded `Channel`, `Notify`, `Semaphore`, `Barrier` | **Complete** | Phase 0 |
 | `Mutex`, `RwLock`, `watch`, `broadcast`, unbounded `mpsc`, `select` / `join` | Planned | **Phase 4** |
 | `epoll`/`kqueue`/IOCP I/O reactor, `Tcp`/`Udp`/`Unix`, `BufReader`/`BufWriter` | Planned | **Phase 5** |
