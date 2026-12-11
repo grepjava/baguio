@@ -154,6 +154,7 @@ void baguio_cancel_token_cancel(uint64_t tok_handle, int64_t from_worker) {
                 to_wake.head = cur->wakers.head;
             }
             to_wake.tail = cur->wakers.tail;
+            to_wake.len += cur->wakers.len;
             bg_waker_list_init(&cur->wakers);
         }
         bg_cond_broadcast(&cur->cv);

@@ -178,10 +178,14 @@ typedef struct bg_waker_node {
 typedef struct {
     bg_waker_node_t *head;
     bg_waker_node_t *tail;
+    size_t           len;
+    size_t           sweep_threshold;
 } bg_waker_list_t;
 
 static inline void bg_waker_list_init(bg_waker_list_t *l) {
     l->head = l->tail = NULL;
+    l->len = 0u;
+    l->sweep_threshold = 64u;
 }
 
 static inline void bg_waker_list_push_node(bg_waker_list_t *l, bg_waker_node_t *n) {
@@ -189,6 +193,35 @@ static inline void bg_waker_list_push_node(bg_waker_list_t *l, bg_waker_node_t *
     if (l->tail) l->tail->next = n;
     else l->head = n;
     l->tail = n;
+    l->len++;
+}
+
+/* Reap already-claimed BG_WAKER_SELECT nodes in O(N) amortized O(1) per push.
+ * Prevents unbounded memory retention on long-lived primitives (e.g.,
+ * CancellationToken, Watch, Notify) that are repeatedly polled via Select. */
+static inline void bg_waker_list_prune_claimed(bg_waker_list_t *l) {
+    bg_waker_node_t *prev = NULL;
+    bg_waker_node_t *cur  = l->head;
+    size_t live = 0u;
+    while (cur) {
+        bg_waker_node_t *next = cur->next;
+        if (cur->kind == BG_WAKER_SELECT && cur->select_set &&
+            bg_select_is_claimed(cur->select_set)) {
+            if (prev) prev->next = next;
+            else      l->head    = next;
+            bg_select_unref(cur->select_set);
+            free(cur);
+        } else {
+            prev = cur;
+            live++;
+        }
+        cur = next;
+    }
+    l->tail = prev;
+    l->len  = live;
+    size_t next_thresh = live * 2u;
+    if (next_thresh < 64u) next_thresh = 64u;
+    l->sweep_threshold = next_thresh;
 }
 
 static inline void bg_waker_list_push_task(bg_waker_list_t *l, uint64_t task_id, int64_t extra) {
@@ -225,6 +258,10 @@ static inline void bg_waker_list_push_coro(bg_waker_list_t *l, uint64_t coro_coo
 /* Takes ownership of one reference to `sel` (caller calls bg_select_ref first). */
 static inline void bg_waker_list_push_select(bg_waker_list_t *l, struct bg_select_set *sel,
                                              int64_t branch, int64_t extra) {
+    size_t thresh = l->sweep_threshold ? l->sweep_threshold : 64u;
+    if (l->len >= thresh) {
+        bg_waker_list_prune_claimed(l);
+    }
     bg_waker_node_t *n = (bg_waker_node_t *)malloc(sizeof(bg_waker_node_t));
     if (!n) abort();
     n->kind          = BG_WAKER_SELECT;
@@ -244,6 +281,7 @@ static inline bg_waker_node_t *bg_waker_list_pop_raw(bg_waker_list_t *l) {
     if (!n) return NULL;
     l->head = n->next;
     if (!l->head) l->tail = NULL;
+    if (l->len > 0u) l->len--;
     n->next = NULL;
     return n;
 }
@@ -288,6 +326,8 @@ static inline void bg_waker_list_clear(bg_waker_list_t *l) {
         n = next;
     }
     l->head = l->tail = NULL;
+    l->len = 0u;
+    l->sweep_threshold = 64u;
 }
 
 /* Wake a node whose BG_WAKER_SELECT has NOT been pre-claimed yet (broadcast wake lists). */
